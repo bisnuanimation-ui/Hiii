@@ -42,7 +42,7 @@ jobs:
 
       - name: Install Capacitor CLI & Android platform
         run: |
-          npm install --no-save @capacitor/core @capacitor/cli @capacitor/android
+          npm install --no-save --legacy-peer-deps @capacitor/core @capacitor/cli @capacitor/android
           if [ ! -f android/gradlew ]; then
             npx cap add android || true
           fi

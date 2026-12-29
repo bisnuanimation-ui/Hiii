@@ -79,6 +79,7 @@ import {
   saveDismissedVersion,
   triggerUpdateNotification,
 } from './lib/appUpdater';
+import { subscribeToLiveAppUpdates } from './lib/firebaseUpdater';
 import { BuildHubPanel } from './components/BuildHubPanel';
 import { ExportModal } from './components/ExportModal';
 import { NewProjectModal } from './components/NewProjectModal';
@@ -414,9 +415,28 @@ export default function App() {
   const [directConfig, setDirectConfig] = useState<DirectVaultConfig | null>(null);
   const [directPasscode, setDirectPasscode] = useState<string | null>(null);
   const [availableUpdate, setAvailableUpdate] = useState<RemoteUpdateManifest | null>(null);
+  const [livePushStatus, setLivePushStatus] = useState<'connecting' | 'live' | 'error'>('connecting');
+  const [latestRemoteUpdate, setLatestRemoteUpdate] = useState<RemoteUpdateManifest | null>(null);
+  const notifiedVersionRef = useRef<string>('');
   useEffect(() => {
     saveApiRoutingMode(routingMode);
   }, [routingMode]);
+  useEffect(() => {
+    const unsubscribe = subscribeToLiveAppUpdates(
+      (manifest, hasUpdate) => {
+        setLatestRemoteUpdate(manifest);
+        if (!hasUpdate) return;
+        if (loadDismissedVersion() === manifest.version && !manifest.mandatory) return;
+        setAvailableUpdate(manifest);
+        if (loadNotifyEnabled() && notifiedVersionRef.current !== manifest.version) {
+          notifiedVersionRef.current = manifest.version;
+          triggerUpdateNotification(manifest);
+        }
+      },
+      (status) => setLivePushStatus(status)
+    );
+    return unsubscribe;
+  }, []);
   useEffect(() => {
     if (!loadAutoCheckEnabled()) return;
     let active = true;
@@ -425,7 +445,10 @@ export default function App() {
         if (!active || !res.hasUpdate) return;
         if (loadDismissedVersion() === res.manifest.version && !res.manifest.mandatory) return;
         setAvailableUpdate(res.manifest);
-        if (loadNotifyEnabled()) triggerUpdateNotification(res.manifest);
+        if (loadNotifyEnabled() && notifiedVersionRef.current !== res.manifest.version) {
+          notifiedVersionRef.current = res.manifest.version;
+          triggerUpdateNotification(res.manifest);
+        }
       })
       .catch(() => {});
     return () => {
@@ -2163,6 +2186,8 @@ Preferred art style: ${drawStyle}.`;
                   setDirectPasscode(null);
                 }}
                 onUpdateFound={(manifest) => setAvailableUpdate(manifest)}
+                livePushStatus={livePushStatus}
+                latestRemoteUpdate={latestRemoteUpdate}
               />
             )}
 

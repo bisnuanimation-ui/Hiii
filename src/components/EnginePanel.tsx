@@ -167,6 +167,8 @@ interface EnginePanelProps {
   onDirectUnlocked: (cfg: DirectVaultConfig, passcode: string) => void;
   onDirectLocked: () => void;
   onUpdateFound: (manifest: RemoteUpdateManifest) => void;
+  livePushStatus?: 'connecting' | 'live' | 'error';
+  latestRemoteUpdate?: RemoteUpdateManifest | null;
 }
 
 const DRAW_STYLES: Array<{ id: DrawStyle; label: string; desc: string }> = [
@@ -223,6 +225,8 @@ export function EnginePanel({
   onDirectUnlocked,
   onDirectLocked,
   onUpdateFound,
+  livePushStatus,
+  latestRemoteUpdate,
 }: EnginePanelProps) {
   const [health, setHealth] = useState<StudioHealthInfo | null>(null);
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
@@ -1020,7 +1024,11 @@ export function EnginePanel({
         />
 
         {/* Self-Hosted APK Update Notification Card — matches screenshot */}
-        <AppUpdateCard onUpdateFound={onUpdateFound} />
+        <AppUpdateCard
+          onUpdateFound={onUpdateFound}
+          livePushStatus={livePushStatus}
+          latestRemoteUpdate={latestRemoteUpdate}
+        />
 
         {/* Online Cloud Providers Summary */}
         <div className="rounded-2xl bg-[#1C1E24] border border-white/10 p-4 space-y-3">
