@@ -1,4 +1,4 @@
-export type AppMode = 'gallery' | 'studio' | 'inbetween' | 'principles' | 'grade' | 'engine' | 'build' | 'admin';
+export type AppMode = 'gallery' | 'studio' | 'inbetween' | 'agents' | 'principles' | 'grade' | 'engine' | 'build' | 'admin';
 
 export type EngineMode = 'offline' | 'online';
 export type OnlineProvider = 'gemini' | 'claude' | 'openai' | 'custom';
@@ -450,3 +450,51 @@ export interface DirectorResponse {
   principleReason?: string;
 }
 
+export type AgentStatus = 'idle' | 'working' | 'done' | 'error';
+
+export interface AgentTaskCard {
+  id: string;
+  number: number; // 1..12
+  name: string;
+  roleBn: string;
+  assignedFrames: string;
+  status: AgentStatus;
+  detail: string;
+  previewUrl?: string;
+}
+
+export interface MultiAgentKeyframeSpec {
+  role: 'keyA' | 'keyB' | 'keyC';
+  note: string;
+  pose: AnimeBodyPose;
+  extraStrokes?: AnimePencilStroke[];
+  smearIntensity?: number;
+}
+
+export interface MultiAgentPlan {
+  engine: string;
+  sceneSummary: string;
+  detectedCanvasNote: string;
+  characterNote: string;
+  style: AnimePencilStyle;
+  layoutStrokes: AnimePencilStroke[];
+  keyframes: [MultiAgentKeyframeSpec, MultiAgentKeyframeSpec, MultiAgentKeyframeSpec];
+  agentNotes: Record<string, string>;
+}
+
+export interface MultiAgentRunOptions {
+  prompt: string;
+  frameCount: number; // 7..12
+  pencilStyle: AnimePencilStyle;
+  lineBoil: number; // 0 (off) .. 2 (classic hand-drawn boil)
+  inspectCanvas: boolean;
+  existingCanvasUrl?: string;
+  width: number;
+  height: number;
+  fps: number;
+  engineMode: 'auto' | 'online' | 'offline';
+  onlineProvider: OnlineProvider;
+  routingMode: 'auto' | 'direct' | 'server';
+  directConfig?: unknown;
+  principles: ActivePrinciple[];
+}

@@ -1803,6 +1803,135 @@ ${prompt}`;
     }
   });
 
+  app.post('/api/agents/frame-studio', async (req, res) => {
+    const body = (req.body || {}) as Record<string, unknown>;
+    const prompt = typeof body.prompt === 'string' ? body.prompt.trim().slice(0, 600) : '';
+    if (!prompt) {
+      res.status(400).json({ error: 'Animation prompt is required.' });
+      return;
+    }
+
+    const frameCount = clamp(Math.round(Number(body.frameCount ?? 9)), 7, 12);
+    const pencilStyle =
+      body.pencilStyle === 'douga' || body.pencilStyle === 'rough-pencil'
+        ? body.pencilStyle
+        : 'genga';
+    const canvasNote = typeof body.canvasNote === 'string' ? body.canvasNote.slice(0, 300) : '';
+    const provider: ProviderId =
+      body.provider === 'claude' ||
+      body.provider === 'openai' ||
+      body.provider === 'custom' ||
+      body.provider === 'gemini'
+        ? body.provider
+        : runtimeConfig.activeProvider || 'gemini';
+    const modelOverride =
+      typeof body.model === 'string' && body.model.trim() ? body.model.trim().slice(0, 140) : undefined;
+
+    const image =
+      typeof body.canvasDataUrl === 'string' ? parseDataUrl(body.canvasDataUrl) : null;
+    const images: ImagePart[] = image ? [image] : [];
+
+    const systemInstruction = `You are the Lead Animation Supervisor running a 12-agent hand-drawn 2D anime studio ("KomaFlow Studio").
+Instead of sliding one static frame around, you MUST design 3 genuinely DIFFERENT articulated Genga Keyframes (keyA = start/anticipation, keyB = extreme/peak action, keyC = follow-through/settle) so intermediate agents can draw every single in-between frame freshly between neighbors!
+
+Rules:
+- Reply with STRICT JSON ONLY matching the schema below.
+- Write sceneSummary, characterNote, notes, and agentNotes in natural Bengali (matching user language) with concise clarity.
+- Normalized canvas coordinates are [x, y] in 0..1 (head ~ y:0.20..0.32, chest ~ y:0.38..0.48, pelvis ~ y:0.52..0.60, ankles ~ y:0.78..0.88).
+- Make keyA, keyB, keyC DRASTICALLY DIFFERENT dynamic poses (distinct head yaw/pitch/tilt/eyeOpen/expression/hairLag, elbows/wrists/hands bending naturally, hips/knees/ankles shifting weight, coatLag).
+- Draw custom scene props & action FX using extraStrokes per keyframe (different positions/curves in keyA, keyB, keyC!) and layoutStrokes for ground/environment so ANY prompt (sword slash, magic spell, flying, cat, dancing, punching, running, umbrella in rain, fire, rocket, soccer kick) looks genuinely hand-drawn frame-by-frame.
+- Stroke roles: "construction" | "rough" | "clean" | "shade" | "motion".
+
+JSON Schema:
+{
+  "sceneSummary": string,
+  "characterNote": string,
+  "layoutStrokes": Array<{ "points": Array<[number, number]>, "role": "construction"|"rough"|"clean"|"shade"|"motion", "width"?: number, "closed"?: boolean, "color"?: string }>,
+  "agentNotes": {
+    "director": string, "model": string, "layout": string,
+    "keyA": string, "keyB": string, "keyC": string,
+    "ib1": string, "ib2": string, "ib3": string, "ib4": string,
+    "cleanup": string, "qa": string
+  },
+  "keyframes": [
+    {
+      "role": "keyA" | "keyB" | "keyC",
+      "note": string,
+      "smearIntensity": number,
+      "extraStrokes": Array<{ "points": Array<[number, number]>, "role": "construction"|"rough"|"clean"|"shade"|"motion", "width"?: number, "closed"?: boolean, "color"?: string }>,
+      "pose": {
+        "headCenter": [number, number],
+        "headRadius": number,
+        "head": { "yaw": number, "pitch": number, "tiltDeg": number, "eyeOpen": number, "lookX": number, "lookY": number, "mouthOpen": number, "expression": "neutral"|"happy"|"determined"|"surprised"|"sad", "hairLagX": number, "hairLagY": number },
+        "neck": [number, number],
+        "chest": [number, number],
+        "pelvis": [number, number],
+        "leftShoulder": [number, number], "leftElbow": [number, number], "leftWrist": [number, number],
+        "leftHand": { "wristAngleDeg": number, "fingerCurl": number, "spread": number, "gesture": "open"|"fist"|"point"|"wave"|"pinch"|"bend_back" },
+        "rightShoulder": [number, number], "rightElbow": [number, number], "rightWrist": [number, number],
+        "rightHand": { "wristAngleDeg": number, "fingerCurl": number, "spread": number, "gesture": "open"|"fist"|"point"|"wave"|"pinch"|"bend_back" },
+        "leftHip": [number, number], "leftKnee": [number, number], "leftAnkle": [number, number],
+        "rightHip": [number, number], "rightKnee": [number, number], "rightAnkle": [number, number],
+        "coatLagX": number, "coatLagY": number
+      }
+    }
+  ]
+}`;
+
+    const promptText = `User animation command: ${prompt}
+Target frames: ${frameCount}
+Pencil style: ${pencilStyle}
+Existing canvas inspection: ${canvasNote || 'Blank or unknown canvas.'}
+Produce 3 rich, distinct keyframes (keyA, keyB, keyC) plus custom layoutStrokes and per-keyframe extraStrokes so every single frame in the ${frameCount}-frame sequence feels hand-drawn.`;
+
+    try {
+      if (provider !== 'gemini') {
+        const eff = getEffectiveProvider(provider);
+        const isReady =
+          provider === 'custom'
+            ? Boolean(eff.apiKey && eff.baseUrl && eff.model)
+            : Boolean(eff.apiKey);
+        if (isReady) {
+          try {
+            const result = await callNonGeminiProvider({
+              provider,
+              modelOverride,
+              systemInstruction,
+              promptText,
+              images,
+              jsonSchemaHint: 'Strict JSON matching the 12-agent animation schema.',
+            });
+            const parsed = JSON.parse(result.text) as Record<string, unknown>;
+            res.json({ ...parsed, engine: `${provider}:${eff.model}` });
+            return;
+          } catch {
+            // Fall through to Gemini if configured
+          }
+        }
+      }
+
+      if (!getEffectiveProvider('gemini').apiKey) {
+        res.status(503).json({
+          error: 'No server AI API key configured. Using local 12-agent engine instead.',
+        });
+        return;
+      }
+
+      const result = await callGeminiStructured({
+        modelOverride: provider === 'gemini' ? modelOverride : undefined,
+        systemInstruction,
+        promptText,
+        images,
+        schema: { type: 'object' },
+      });
+      const parsed = JSON.parse(result.text) as Record<string, unknown>;
+      res.json({ ...parsed, engine: `gemini:${getEffectiveProvider('gemini').model}` });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unexpected server error';
+      res.status(502).json({ error: `Multi-agent planner failed: ${msg}` });
+    }
+  });
+
   if (!IS_PROD) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({

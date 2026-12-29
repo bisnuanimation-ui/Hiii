@@ -58,6 +58,7 @@ import { MaterialAsset, renderMaterialToDataUrl } from './lib/materials';
 import { StudioCanvas, StudioCanvasHandle } from './components/StudioCanvas';
 import { GalleryView } from './components/GalleryView';
 import { InBetweenPanel } from './components/InBetweenPanel';
+import { MultiAgentPanel } from './components/MultiAgentPanel';
 import { PrinciplesPanel } from './components/PrinciplesPanel';
 import { ColorGradePanel } from './components/ColorGradePanel';
 import { EnginePanel, OFFLINE_MODEL_PACKS, OfflineModelPackMeta } from './components/EnginePanel';
@@ -117,6 +118,7 @@ import {
   Lasso,
   Layers,
   LayoutGrid,
+  Users,
   Link2,
   Loader2,
   Minus,
@@ -2039,6 +2041,7 @@ Preferred art style: ${drawStyle}.`;
 
       {/* SUB-PANELS (In-Between, 12 Principles, Color Grade, Engine Models, Admin Panel, GitHub & Build) */}
       {(mode === 'inbetween' ||
+        mode === 'agents' ||
         mode === 'principles' ||
         mode === 'grade' ||
         mode === 'engine' ||
@@ -2057,15 +2060,17 @@ Preferred art style: ${drawStyle}.`;
             <span className="text-sm font-semibold">
               {mode === 'inbetween'
                 ? 'AI In-Between Studio'
-                : mode === 'principles'
-                  ? '12 Principles of Animation'
-                  : mode === 'grade'
-                    ? 'Color Grade / FX'
-                    : mode === 'engine'
-                      ? 'Settings & Studio Admin'
-                      : mode === 'admin'
-                        ? 'API & Model Admin Panel'
-                        : 'GitHub & Build Files'}
+                : mode === 'agents'
+                  ? '12-Agent Frame Studio'
+                  : mode === 'principles'
+                    ? '12 Principles of Animation'
+                    : mode === 'grade'
+                      ? 'Color Grade / FX'
+                      : mode === 'engine'
+                        ? 'Settings & Studio Admin'
+                        : mode === 'admin'
+                          ? 'API & Model Admin Panel'
+                          : 'GitHub & Build Files'}
             </span>
             <button
               type="button"
@@ -2113,6 +2118,33 @@ Preferred art style: ${drawStyle}.`;
                   setInBetweens(nextFrames.map((f) => ({ ...f, duration: 1 })));
                   setActiveFrameIdx(0);
                   setFrameRevision((r) => r + 1);
+                }}
+              />
+            )}
+
+            {mode === 'agents' && (
+              <MultiAgentPanel
+                existingCanvasUrl={activeFrame.dataUrl || ''}
+                canvasWidth={currentProject.width}
+                canvasHeight={currentProject.height}
+                fps={fps}
+                onlineProvider={onlineProvider}
+                routingMode={routingMode}
+                directConfig={directConfig}
+                principles={principles}
+                onApplyFramesToTimeline={(generated, summary) => {
+                  if (generated.length < 2) return;
+                  const first = generated[0];
+                  const last = generated[generated.length - 1];
+                  const mids = generated.slice(1, -1);
+                  setFirstFrameUrl(first.dataUrl);
+                  setLastFrameUrl(last.dataUrl);
+                  setInBetweens(mids.map((f) => ({ ...f, duration: 1 })));
+                  setActiveFrameIdx(0);
+                  setFrameRevision((r) => r + 1);
+                  setMode('studio');
+                  setIsPlaying(true);
+                  showToast(`${generated.length} hand-drawn frames added! (${summary.slice(0, 28)})`);
                 }}
               />
             )}
@@ -3017,6 +3049,18 @@ Preferred art style: ${drawStyle}.`;
                     <Sparkles className="w-4 h-4 text-[#FACC15]" />
                   )}
                   <span>{runningModel ? 'Running Gemini…' : 'Run Gemini Model (AI Tween)'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveSheet('none');
+                    setIsPlaying(false);
+                    setMode('agents');
+                  }}
+                  className="w-full px-4 py-3 flex items-center gap-3 hover:bg-white/10 border-b border-white/10 text-left"
+                >
+                  <Users className="w-4 h-4 text-sky-300" />
+                  <span>12-Agent Frame Studio (Hand-Drawn)</span>
                 </button>
                 <button
                   type="button"
