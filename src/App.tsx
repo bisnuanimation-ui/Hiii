@@ -70,6 +70,15 @@ import {
   loadApiRoutingMode,
   saveApiRoutingMode,
 } from './lib/directApiVault';
+import {
+  checkForAppUpdate,
+  loadAutoCheckEnabled,
+  loadDismissedVersion,
+  loadNotifyEnabled,
+  RemoteUpdateManifest,
+  saveDismissedVersion,
+  triggerUpdateNotification,
+} from './lib/appUpdater';
 import { BuildHubPanel } from './components/BuildHubPanel';
 import { ExportModal } from './components/ExportModal';
 import { NewProjectModal } from './components/NewProjectModal';
@@ -404,9 +413,25 @@ export default function App() {
   const [routingMode, setRoutingMode] = useState<ApiRoutingMode>(() => loadApiRoutingMode());
   const [directConfig, setDirectConfig] = useState<DirectVaultConfig | null>(null);
   const [directPasscode, setDirectPasscode] = useState<string | null>(null);
+  const [availableUpdate, setAvailableUpdate] = useState<RemoteUpdateManifest | null>(null);
   useEffect(() => {
     saveApiRoutingMode(routingMode);
   }, [routingMode]);
+  useEffect(() => {
+    if (!loadAutoCheckEnabled()) return;
+    let active = true;
+    checkForAppUpdate()
+      .then((res) => {
+        if (!active || !res.hasUpdate) return;
+        if (loadDismissedVersion() === res.manifest.version && !res.manifest.mandatory) return;
+        setAvailableUpdate(res.manifest);
+        if (loadNotifyEnabled()) triggerUpdateNotification(res.manifest);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
   const [offlinePacks, setOfflinePacks] = useState<Record<string, boolean>>(() => {
     try {
       const raw = localStorage.getItem(OFFLINE_PACKS_STORAGE_KEY);
@@ -1570,16 +1595,34 @@ export default function App() {
       const safeSnap = currentSnap && currentSnap.length < 2_500_000 ? currentSnap : undefined;
       const runDirectDirector = async () => {
         if (!directConfig || !isDirectProviderReady(directConfig, onlineProvider)) {
-          throw new Error('Direct API key not unlocked or configured.');
+          throw new Error('Direct API key not unlocked or configured. Open Settings → Admin Panel (Direct).');
         }
-        const sysPrompt = `You are KomaFlow AI Director inside a 2D animation studio. Reply concisely in the user's language (Bengali, Banglish, or English).
-Return strict JSON: { "reply": string, "principleReason"?: string, "recommendedPrinciples"?: Array<{ "id": string, "weight": number }>, "actions": Array<{ "type": string, ... }> }
-Allowed actions: draw_shape, draw_vector, draw_anime_sequence, draw_text, block_poses, add_frames, duplicate_frame, delete_frame, goto_frame, set_frame_duration, set_fps, play_animation, toggle_onion_skin, toggle_motion_arc, generate_inbetweens, set_brush, set_paper_color, transform_layer, add_layer, clear_layer, flip_layer_x, flip_layer_y, invert_layer, set_color_grade, open_mode, export_modal.`;
+        const sysPrompt = `You are KomaFlow AI Director — a master 2D animator and vector illustrator inside a drawing studio canvas.
+The user writes or speaks in Bengali (বাংলা), Banglish, or English. Reply concisely in the SAME language.
+CRITICAL: NEVER refuse a creative request or return empty actions! For ANY subject or action the user asks for, ALWAYS invent custom multi-layered artwork and animate it immediately on the timeline!
+
+Return strict JSON:
+{
+  "reply": string,
+  "principleReason"?: string,
+  "recommendedPrinciples"?: Array<{ "id": string, "weight": number }>,
+  "actions": Array<{ "type": string, ... }>
+}
+
+Action formats:
+- "draw_vector": { "paths": [{ "points": [[x,y], ...], "fill"?: "#hex", "stroke"?: "#hex", "width"?: 2..8, "closed"?: true, "smooth"?: true }] }  (normalized 0..1 coordinates, multi-layer shading & outlines!)
+- "draw_shape": { "shape": "circle"|"rect"|"triangle"|"star"|"line"|"heart"|"arrow"|"cloud"|"ground"|"sun"|"tree"|"house"|"cat"|"dog"|"bird"|"car"|"character", "x": 0..1, "y": 0..1, "size": 0.14..0.52, "color": "#hex", "fill": true }
+- "draw_anime_sequence": { "animeMotion": "wave_turn"|"head_turn"|"wrist_bend"|"punch"|"jump"|"walk"|"dance", "count": 4..10, "pencilStyle": "genga"|"douga"|"rough-pencil" }
+- "draw_text": { "text": string, "bubbleStyle": "none"|"speech"|"thought"|"burst"|"banner", "x": 0..1, "y": 0..1, "color": "#hex", "size": 24..100 }
+- "block_poses": { "steps": [{ "frameIndex": 1..N, "note": string, "duration": 1..4, "dx": -0.4..0.4, "dy": -0.4..0.4, "scale": 0.7..1.4, "flipX"?: boolean }] }  (create 6-8 smooth keyframes with anticipation, curved arcs, squash/stretch, slow-in/out!)
+- "add_frames": { "count": 1..12 }, "set_fps": { "fps": 4..30 }, "play_animation": { "playing": true }, "toggle_onion_skin": { "enabled": true }, "set_color_grade": { "gradePreset": "warm"|"cool"|"noir"|"cinematic"|"vivid"|"reset" }, "set_paper_color": { "color": "#hex" }.
+
+Preferred art style: ${drawStyle}.`;
         const directRes = await callDirectProvider({
           config: directConfig,
           provider: onlineProvider,
           systemInstruction: sysPrompt,
-          promptText: `State: ${timelineFrames.length} frames, active ${clampedIdx + 1}, ${fps}fps, brush ${brush.kind} ${brush.color}, playing=${isPlaying}.\nDirection: ${trimmed}`,
+          promptText: `State: ${timelineFrames.length} frames, active ${clampedIdx + 1}, ${fps}fps, canvas ${currentProject.width}x${currentProject.height}, brush ${brush.kind} ${brush.color}, playing=${isPlaying}.\nUser Direction:\n${trimmed}`,
           imageDataUrls: safeSnap ? [safeSnap] : [],
         });
         return JSON.parse(directRes.text) as DirectorResponse;
@@ -1887,6 +1930,43 @@ Allowed actions: draw_shape, draw_vector, draw_anime_sequence, draw_text, block_
 
   return (
     <div className="h-screen w-screen overflow-hidden flex flex-col bg-[#B8B8B8] text-[#18181B]">
+      {/* In-App Update Notification Banner */}
+      {availableUpdate && (
+        <div className="shrink-0 px-3 py-2 bg-[#0F172A] border-b border-amber-400/40 text-white flex flex-wrap items-center justify-between gap-2 z-50">
+          <div className="text-xs flex items-center gap-2 min-w-0">
+            <span className="px-1.5 py-0.5 rounded bg-amber-500/25 border border-amber-400/40 text-amber-200 font-mono text-[10px] shrink-0">
+              v{availableUpdate.version}
+            </span>
+            <span className="truncate">
+              {availableUpdate.notes || 'নতুন APK আপডেট পাওয়া গেছে!'}
+            </span>
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            {availableUpdate.apkUrl && (
+              <a
+                href={availableUpdate.apkUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="px-2.5 py-1 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-[#0b1210] text-[11px] font-bold"
+              >
+                Update APK
+              </a>
+            )}
+            {!availableUpdate.mandatory && (
+              <button
+                type="button"
+                onClick={() => {
+                  saveDismissedVersion(availableUpdate.version);
+                  setAvailableUpdate(null);
+                }}
+                className="px-2 py-1 rounded-lg bg-white/10 hover:bg-white/20 text-[11px]"
+              >
+                Later
+              </button>
+            )}
+          </div>
+        </div>
+      )}
       {/* Hidden File Inputs & Synced Audio */}
       <input
         ref={photoInputRef}
@@ -2082,6 +2162,7 @@ Allowed actions: draw_shape, draw_vector, draw_anime_sequence, draw_text, block_
                   setDirectConfig(null);
                   setDirectPasscode(null);
                 }}
+                onUpdateFound={(manifest) => setAvailableUpdate(manifest)}
               />
             )}
 

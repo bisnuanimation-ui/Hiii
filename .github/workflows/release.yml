@@ -1,0 +1,78 @@
+name: Release APK & Update Notification Manifest
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Install dependencies & build web bundle
+        run: |
+          npm install --legacy-peer-deps
+          npm run build
+
+      - name: Sync Capacitor Android
+        run: |
+          npm install --no-save @capacitor/core @capacitor/cli @capacitor/android
+          if [ ! -f android/gradlew ]; then
+            npx cap add android || true
+          fi
+          npx cap sync android
+
+      - name: Build Android APK
+        working-directory: android
+        run: |
+          chmod +x gradlew || true
+          ./gradlew assembleDebug --no-daemon
+          cp app/build/outputs/apk/debug/app-debug.apk ../KomaFlow-Studio.apk
+
+      - name: Generate update.json for in-app update notifications
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          RUN_NUM: ${{ github.run_number }}
+          REPO: ${{ github.repository }}
+        run: |
+          node -e "
+            const fs = require('fs');
+            const refName = process.env.REF_NAME || 'v1.2.1';
+            const version = refName.replace(/^v/, '');
+            const buildNumber = 120 + Number(process.env.RUN_NUM || 1);
+            const data = {
+              appName: 'KomaFlow Studio',
+              version,
+              buildNumber,
+              releaseDate: new Date().toISOString().slice(0, 10),
+              notes: 'KomaFlow Studio v' + version + ' is ready to download and install.',
+              apkUrl: 'https://github.com/' + process.env.REPO + '/releases/download/' + refName + '/KomaFlow-Studio.apk',
+              mandatory: false
+            };
+            fs.writeFileSync('update.json', JSON.stringify(data, null, 2));
+          "
+
+      - name: Publish GitHub Release with APK & update.json
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            KomaFlow-Studio.apk
+            update.json
+          generate_release_notes: true

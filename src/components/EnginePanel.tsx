@@ -10,7 +10,9 @@ import {
 } from '../types/studio';
 import { RealModelManager } from './RealModelManager';
 import { AdminPanel } from './AdminPanel';
+import { AppUpdateCard } from './AppUpdateCard';
 import { ApiRoutingMode, DirectVaultConfig } from '../lib/directApiVault';
+import { RemoteUpdateManifest } from '../lib/appUpdater';
 import {
   Check,
   Cloud,
@@ -164,6 +166,7 @@ interface EnginePanelProps {
   directPasscode: string | null;
   onDirectUnlocked: (cfg: DirectVaultConfig, passcode: string) => void;
   onDirectLocked: () => void;
+  onUpdateFound: (manifest: RemoteUpdateManifest) => void;
 }
 
 const DRAW_STYLES: Array<{ id: DrawStyle; label: string; desc: string }> = [
@@ -219,6 +222,7 @@ export function EnginePanel({
   directPasscode,
   onDirectUnlocked,
   onDirectLocked,
+  onUpdateFound,
 }: EnginePanelProps) {
   const [health, setHealth] = useState<StudioHealthInfo | null>(null);
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
@@ -1014,6 +1018,9 @@ export function EnginePanel({
             onChangeEngineMode('online');
           }}
         />
+
+        {/* Self-Hosted APK Update Notification Card — matches screenshot */}
+        <AppUpdateCard onUpdateFound={onUpdateFound} />
 
         {/* Online Cloud Providers Summary */}
         <div className="rounded-2xl bg-[#1C1E24] border border-white/10 p-4 space-y-3">

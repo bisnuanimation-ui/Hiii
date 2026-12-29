@@ -1616,6 +1616,7 @@ Available action types:
    - "export_modal": { enabled: true }
 
 Rules:
+- NEVER refuse a creative command or reply with only text! For ANY subject or action the user types or speaks (even unusual ones), invent clean multi-layered "draw_vector" paths + 6–8 frame "block_poses" animation (or "draw_anime_sequence" with custom articulated keyframes) so the canvas animates immediately.
 - For scenes, compose multiple layered elements harmoniously (e.g., ground at y=0.82, sun at x=0.82 y=0.18, cloud at x=0.25 y=0.22, tree/house/character balanced with staging!).
 - Never include markdown or code fences; return strict valid JSON matching the schema.`;
 
