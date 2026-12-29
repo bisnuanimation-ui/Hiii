@@ -3,6 +3,7 @@ import {
   checkForAppUpdate,
   CURRENT_APP_VERSION,
   CURRENT_BUILD_NUMBER,
+  getNotificationPermissionState,
   loadAutoCheckEnabled,
   loadNotifyEnabled,
   loadUpdateUrl,
@@ -11,6 +12,7 @@ import {
   saveAutoCheckEnabled,
   saveNotifyEnabled,
   saveUpdateUrl,
+  sendTestUpdateNotification,
   triggerUpdateNotification,
 } from '../lib/appUpdater';
 import {
@@ -311,6 +313,35 @@ export function AppUpdateCard({
           Check for Update
         </button>
 
+        <button
+          type="button"
+          onClick={async () => {
+            const p = getNotificationPermissionState();
+            if (p !== 'granted') {
+              const ok = await requestUpdateNotificationPermission();
+              setNotifyEnabled(ok);
+              if (!ok) {
+                setStatus({
+                  type: 'err',
+                  text: 'নোটিফিকেশন পারমিশন বন্ধ আছে — ফোন/ব্রাউজার সেটিংস থেকে চালু করুন।',
+                });
+                return;
+              }
+            }
+            const sent = sendTestUpdateNotification();
+            setStatus({
+              type: sent ? 'ok' : 'err',
+              text: sent
+                ? 'টেস্ট নোটিফিকেশন পাঠানো হয়েছে!'
+                : 'ব্রাউজার নোটিফিকেশন সাপোর্ট নেই, তবে ইন-অ্যাপ ব্যানার সবসময় কাজ করবে।',
+            });
+          }}
+          className="px-3 py-2 rounded-xl bg-white/10 hover:bg-white/20 text-white text-xs font-semibold inline-flex items-center gap-1.5"
+        >
+          <Bell className="w-3.5 h-3.5 text-sky-300" />
+          Test Notification
+        </button>
+
         {status?.manifest?.apkUrl && status.type === 'update' && (
           <a
             href={status.manifest.apkUrl}
@@ -322,6 +353,12 @@ export function AppUpdateCard({
             Download APK v{status.manifest.version}
           </a>
         )}
+      </div>
+
+      <div className="p-2.5 rounded-xl bg-black/25 border border-white/10 text-[10px] text-white/65 leading-relaxed">
+        <span className="font-semibold text-emerald-300">APK Permissions:</span> বিল্ড করা APK-তে{' '}
+        <span className="font-mono text-white/85">POST_NOTIFICATIONS</span> ও{' '}
+        <span className="font-mono text-white/85">REQUEST_INSTALL_PACKAGES</span> যুক্ত করা আছে। আপডেট ইনস্টলের সময় Android অনুমতি চাইলে <span className="text-white/90 font-semibold">Allow from this source</span> চালু করে দিন।
       </div>
 
       {status && (

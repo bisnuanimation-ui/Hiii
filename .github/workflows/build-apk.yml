@@ -49,6 +49,25 @@ jobs:
             npx cap add android
           fi
           npx cap sync android
+          MANIFEST="android/app/src/main/AndroidManifest.xml"
+          if [ -f "$MANIFEST" ]; then
+            node -e "
+              const fs = require('fs');
+              const p = '$MANIFEST';
+              let xml = fs.readFileSync(p, 'utf8');
+              const perms = [
+                'android.permission.POST_NOTIFICATIONS',
+                'android.permission.REQUEST_INSTALL_PACKAGES',
+                'android.permission.INTERNET'
+              ];
+              for (const perm of perms) {
+                if (!xml.includes(perm)) {
+                  xml = xml.replace('<application', '    <uses-permission android:name=\"' + perm + '\" />\n\n    <application');
+                }
+              }
+              fs.writeFileSync(p, xml);
+            "
+          fi
 
       - name: Build Android APK
         working-directory: android

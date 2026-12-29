@@ -17,7 +17,7 @@ import {
   interpolateAnimePose,
   makeNeutralAnimePose,
 } from './animePencilRenderer';
-import { callDirectProvider, type DirectVaultConfig } from './directApiVault';
+import { callDirectProvider, safeParseJsonResponse, type DirectVaultConfig } from './directApiVault';
 
 export const STUDIO_AGENTS_META: Array<{
   id: string;
@@ -964,7 +964,7 @@ export async function runMultiAgentFrameStudio(
           }),
         });
         if (resp.ok) {
-          const parsed = (await resp.json()) as Record<string, unknown>;
+          const parsed = await safeParseJsonResponse<Record<string, unknown>>(resp);
           plan = parseOnlinePlan(parsed, localFallback);
         }
       } catch {

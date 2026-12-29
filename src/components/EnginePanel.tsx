@@ -11,7 +11,7 @@ import {
 import { RealModelManager } from './RealModelManager';
 import { AdminPanel } from './AdminPanel';
 import { AppUpdateCard } from './AppUpdateCard';
-import { ApiRoutingMode, DirectVaultConfig } from '../lib/directApiVault';
+import { ApiRoutingMode, DirectVaultConfig, safeParseJsonResponse } from '../lib/directApiVault';
 import { RemoteUpdateManifest } from '../lib/appUpdater';
 import {
   Check,
@@ -240,11 +240,15 @@ export function EnginePanel({
   const webGpuSupported = typeof navigator !== 'undefined' && 'gpu' in navigator;
 
   useEffect(() => {
+    if (routingMode === 'direct') {
+      setHealth(null);
+      return;
+    }
     fetch('/api/health')
-      .then((r) => r.json())
-      .then((d: StudioHealthInfo) => setHealth(d))
+      .then((r) => (r.ok ? safeParseJsonResponse<StudioHealthInfo>(r) : null))
+      .then((d) => setHealth(d))
       .catch(() => setHealth(null));
-  }, []);
+  }, [routingMode]);
 
   const readyPacks = OFFLINE_MODEL_PACKS.filter((p) => Boolean(offlinePacks[p.id]));
   const bestPack = OFFLINE_MODEL_PACKS.find((p) => p.best) ?? OFFLINE_MODEL_PACKS[0];

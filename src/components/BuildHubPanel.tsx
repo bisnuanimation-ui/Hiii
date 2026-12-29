@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { BuildFileItem, VersionInfo } from '../types/studio';
+import { safeParseJsonResponse } from '../lib/directApiVault';
 import {
   Check,
   Copy,
@@ -20,9 +21,9 @@ export function BuildHubPanel() {
 
   useEffect(() => {
     fetch('/api/build-files')
-      .then((r) => r.json())
+      .then((r) => (r.ok ? safeParseJsonResponse<{ files?: BuildFileItem[] }>(r) : null))
       .then((data) => {
-        if (Array.isArray(data.files) && data.files.length > 0) {
+        if (data && Array.isArray(data.files) && data.files.length > 0) {
           setFiles(data.files);
         }
       })
@@ -32,9 +33,9 @@ export function BuildHubPanel() {
   const checkVersion = (targetChannel: 'stable' | 'beta' | 'canary') => {
     setCheckingVersion(true);
     fetch(`/api/version?channel=${targetChannel}`)
-      .then((r) => r.json())
+      .then((r) => (r.ok ? safeParseJsonResponse<VersionInfo>(r) : null))
       .then((data) => {
-        if (data?.selected) setVersionInfo(data as VersionInfo);
+        if (data?.selected) setVersionInfo(data);
       })
       .catch(() => {})
       .finally(() => setCheckingVersion(false));

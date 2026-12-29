@@ -18,6 +18,7 @@ import {
   buildLocalInBetweenPlan,
   renderInBetweenFrames,
 } from '../lib/interpolation';
+import { safeParseJsonResponse } from '../lib/directApiVault';
 import {
   AlertCircle,
   Check,
@@ -188,25 +189,34 @@ export function InBetweenPanel({
         const cappedCount = Math.min(10, Math.max(2, targetFrameCount));
 
         if (engineMode === 'gemini' && navigator.onLine) {
-          const res = await fetch('/api/inbetween/anime-pencil', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              provider: onlineProvider,
-              firstFrame: firstFrameUrl,
-              lastFrame: lastFrameUrl,
-              frameCount: cappedCount,
-              pencilStyle,
-              motionNotes,
+          try {
+            const res = await fetch('/api/inbetween/anime-pencil', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                provider: onlineProvider,
+                firstFrame: firstFrameUrl,
+                lastFrame: lastFrameUrl,
+                frameCount: cappedCount,
+                pencilStyle,
+                motionNotes,
+                principles,
+                mode: 'inbetween',
+              }),
+            });
+            const data = await safeParseJsonResponse<AnimePencilPlan & { error?: string }>(res);
+            if (!res.ok) throw new Error(data.error || `Server returned ${res.status}`);
+            animePlan = data as AnimePencilPlan;
+          } catch {
+            animePlan = await buildLocalAnimeInBetweenPlan(
+              firstFrameUrl,
+              lastFrameUrl,
+              cappedCount,
               principles,
-              mode: 'inbetween',
-            }),
-          });
-          const data = await res.json();
-          if (!res.ok) {
-            throw new Error(data.error || `Server returned ${res.status}`);
+              pencilStyle,
+              motionNotes
+            );
           }
-          animePlan = data as AnimePencilPlan;
         } else {
           animePlan = await buildLocalAnimeInBetweenPlan(
             firstFrameUrl,
@@ -260,25 +270,31 @@ export function InBetweenPanel({
       let computedPlan: InBetweenPlan;
 
       if (engineMode === 'gemini' && navigator.onLine) {
-        const res = await fetch('/api/inbetween/generate', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            provider: onlineProvider,
-            firstFrame: firstFrameUrl,
-            lastFrame: lastFrameUrl,
-            frameCount: targetFrameCount,
-            fps,
-            preserveShape,
-            motionNotes,
+        try {
+          const res = await fetch('/api/inbetween/generate', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              provider: onlineProvider,
+              firstFrame: firstFrameUrl,
+              lastFrame: lastFrameUrl,
+              frameCount: targetFrameCount,
+              fps,
+              preserveShape,
+              motionNotes,
+              principles,
+            }),
+          });
+          const data = await safeParseJsonResponse<InBetweenPlan & { error?: string }>(res);
+          if (!res.ok) throw new Error(data.error || `Server returned ${res.status}`);
+          computedPlan = data as InBetweenPlan;
+        } catch {
+          computedPlan = buildLocalInBetweenPlan(
+            targetFrameCount,
             principles,
-          }),
-        });
-        const data = await res.json();
-        if (!res.ok) {
-          throw new Error(data.error || `Server returned ${res.status}`);
+            preserveShape
+          );
         }
-        computedPlan = data as InBetweenPlan;
       } else {
         computedPlan = buildLocalInBetweenPlan(
           targetFrameCount,

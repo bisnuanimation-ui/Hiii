@@ -1,4 +1,4 @@
-import { validatePublicHttpsUrlClient } from './directApiVault';
+import { safeParseJsonResponse, validatePublicHttpsUrlClient } from './directApiVault';
 
 export const CURRENT_APP_VERSION = '1.2.0';
 export const CURRENT_BUILD_NUMBER = 120;
@@ -7,6 +7,7 @@ const UPDATE_URL_KEY = 'komaflow_update_json_url_v1';
 const AUTO_CHECK_KEY = 'komaflow_update_auto_check_v1';
 const NOTIFY_ENABLED_KEY = 'komaflow_update_notify_v1';
 const DISMISSED_VERSION_KEY = 'komaflow_update_dismissed_v1';
+const PERMISSION_PROMPT_SEEN_KEY = 'komaflow_perm_prompt_seen_v1';
 
 export interface RemoteUpdateManifest {
   appName: string;
@@ -59,15 +60,37 @@ export function saveAutoCheckEnabled(enabled: boolean): void {
 
 export function loadNotifyEnabled(): boolean {
   try {
-    return localStorage.getItem(NOTIFY_ENABLED_KEY) === 'true';
+    const raw = localStorage.getItem(NOTIFY_ENABLED_KEY);
+    if (raw !== null) return raw === 'true';
+    // Default ON if browser already granted permission
+    if (typeof window !== 'undefined' && 'Notification' in window) {
+      return Notification.permission === 'granted';
+    }
+    return true;
   } catch {
-    return false;
+    return true;
   }
 }
 
 export function saveNotifyEnabled(enabled: boolean): void {
   try {
     localStorage.setItem(NOTIFY_ENABLED_KEY, String(enabled));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function loadPermissionPromptSeen(): boolean {
+  try {
+    return localStorage.getItem(PERMISSION_PROMPT_SEEN_KEY) === 'true';
+  } catch {
+    return false;
+  }
+}
+
+export function savePermissionPromptSeen(seen: boolean): void {
+  try {
+    localStorage.setItem(PERMISSION_PROMPT_SEEN_KEY, String(seen));
   } catch {
     // Ignore storage errors
   }
@@ -109,7 +132,7 @@ export function isNewerUpdate(manifest: RemoteUpdateManifest): boolean {
 
 export async function checkForAppUpdate(customUrl?: string): Promise<UpdateCheckResult> {
   const rawUrl = (customUrl ?? loadUpdateUrl()).trim();
-  let sourceUrl = '/update.json';
+  let sourceUrl = './update.json';
   if (rawUrl) {
     const safeUrl = validatePublicHttpsUrlClient(rawUrl);
     if (!safeUrl) {
@@ -120,10 +143,12 @@ export async function checkForAppUpdate(customUrl?: string): Promise<UpdateCheck
 
   const res = await fetch(sourceUrl, { cache: 'no-store' });
   if (!res.ok) {
-    throw new Error(`Update manifest check failed (${res.status})`);
+    throw new Error(`Update manifest পাওয়া যায়নি (${res.status})।`);
   }
-  const raw = (await res.json()) as Record<string, unknown>;
-  // Support both direct update.json format and release-manifest.json channels.stable format
+  const raw = await safeParseJsonResponse<Record<string, unknown>>(
+    res,
+    'এই লিংকে সঠিক update.json পাওয়া যায়নি (HTML পেজ এসেছে)। GitHub Releases-এর update.json লিংক দিন অথবা Firebase Live Push ব্যবহার করুন।'
+  );
   const stable =
     raw.channels && typeof raw.channels === 'object'
       ? ((raw.channels as Record<string, unknown>).stable as Record<string, unknown> | undefined)
@@ -156,22 +181,42 @@ export async function checkForAppUpdate(customUrl?: string): Promise<UpdateCheck
   };
 }
 
-export async function requestUpdateNotificationPermission(): Promise<boolean> {
-  if (typeof window === 'undefined' || !('Notification' in window)) return false;
-  if (Notification.permission === 'granted') return true;
-  if (Notification.permission === 'denied') return false;
-  const result = await Notification.requestPermission();
-  return result === 'granted';
+export function getNotificationPermissionState(): NotificationPermission | 'unsupported' {
+  if (typeof window === 'undefined' || !('Notification' in window)) return 'unsupported';
+  return Notification.permission;
 }
 
-export function triggerUpdateNotification(manifest: RemoteUpdateManifest): void {
-  if (typeof window === 'undefined' || !('Notification' in window)) return;
-  if (Notification.permission !== 'granted') return;
+export async function requestUpdateNotificationPermission(): Promise<boolean> {
+  if (typeof window === 'undefined' || !('Notification' in window)) return false;
+  if (Notification.permission === 'granted') {
+    saveNotifyEnabled(true);
+    return true;
+  }
+  if (Notification.permission === 'denied') return false;
+  const result = await Notification.requestPermission();
+  const ok = result === 'granted';
+  saveNotifyEnabled(ok);
+  return ok;
+}
+
+export function triggerUpdateNotification(manifest: RemoteUpdateManifest): boolean {
+  if (typeof window === 'undefined' || !('Notification' in window)) return false;
+  if (Notification.permission !== 'granted') return false;
   try {
     new Notification(`${manifest.appName} v${manifest.version} Available!`, {
       body: manifest.notes || 'নতুন APK আপডেট পাওয়া গেছে—অ্যাপ খুলে আপডেট করুন।',
     });
+    return true;
   } catch {
-    // Ignore environments where constructor notifications are restricted
+    return false;
   }
+}
+
+export function sendTestUpdateNotification(): boolean {
+  return triggerUpdateNotification({
+    appName: 'KomaFlow Studio',
+    version: CURRENT_APP_VERSION,
+    buildNumber: CURRENT_BUILD_NUMBER,
+    notes: 'নোটিফিকেশন সঠিকভাবে চালু আছে! নতুন আপডেট এলেই সরাসরি এখানে জানানো হবে।',
+  });
 }

@@ -1,6 +1,6 @@
 import { CustomModelPreset, OnlineProvider } from '../types/studio';
 
-export type ApiRoutingMode = 'auto' | 'direct' | 'server';
+export type ApiRoutingMode = 'direct' | 'auto' | 'server';
 
 export interface DirectProviderEntry {
   apiKey: string;
@@ -16,6 +16,7 @@ export interface DirectVaultConfig {
 
 export const API_ROUTING_MODE_KEY = 'komaflow_api_routing_mode_v1';
 const DIRECT_VAULT_STORAGE_KEY = 'komaflow_direct_vault_v1';
+const BYOK_CONFIG_STORAGE_KEY = 'komaflow_byok_config_v1';
 
 export const DEFAULT_DIRECT_CONFIG: DirectVaultConfig = {
   activeProvider: 'gemini',
@@ -32,131 +33,19 @@ export const DEFAULT_DIRECT_CONFIG: DirectVaultConfig = {
   ],
 };
 
-interface EncryptedVaultEnvelope {
-  version: 1;
-  salt: string;
-  iv: string;
-  ciphertext: string;
-}
-
-function bytesToBase64(bytes: Uint8Array): string {
-  let binary = '';
-  for (let i = 0; i < bytes.length; i += 1) {
-    binary += String.fromCharCode(bytes[i]);
+function normalizeDirectConfig(parsed?: Partial<DirectVaultConfig> | null): DirectVaultConfig {
+  if (!parsed || typeof parsed !== 'object') {
+    return {
+      activeProvider: DEFAULT_DIRECT_CONFIG.activeProvider,
+      providers: {
+        gemini: { ...DEFAULT_DIRECT_CONFIG.providers.gemini },
+        claude: { ...DEFAULT_DIRECT_CONFIG.providers.claude },
+        openai: { ...DEFAULT_DIRECT_CONFIG.providers.openai },
+        custom: { ...DEFAULT_DIRECT_CONFIG.providers.custom },
+      },
+      presets: [...DEFAULT_DIRECT_CONFIG.presets],
+    };
   }
-  return btoa(binary);
-}
-
-function base64ToBytes(b64: string): Uint8Array {
-  const binary = atob(b64);
-  const out = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i += 1) {
-    out[i] = binary.charCodeAt(i);
-  }
-  return out;
-}
-
-async function deriveAesKey(passcode: string, salt: Uint8Array): Promise<CryptoKey> {
-  const enc = new TextEncoder();
-  const baseKey = await crypto.subtle.importKey(
-    'raw',
-    enc.encode(passcode.trim()),
-    'PBKDF2',
-    false,
-    ['deriveKey']
-  );
-  return crypto.subtle.deriveKey(
-    {
-      name: 'PBKDF2',
-      salt: salt as BufferSource,
-      iterations: 120_000,
-      hash: 'SHA-256',
-    },
-    baseKey,
-    { name: 'AES-GCM', length: 256 },
-    false,
-    ['encrypt', 'decrypt']
-  );
-}
-
-export function loadApiRoutingMode(): ApiRoutingMode {
-  try {
-    const raw = localStorage.getItem(API_ROUTING_MODE_KEY);
-    if (raw === 'auto' || raw === 'direct' || raw === 'server') return raw;
-  } catch {
-    // Ignore storage read errors
-  }
-  return 'auto';
-}
-
-export function saveApiRoutingMode(mode: ApiRoutingMode): void {
-  try {
-    localStorage.setItem(API_ROUTING_MODE_KEY, mode);
-  } catch {
-    // Ignore storage write errors
-  }
-}
-
-export function hasDirectVault(): boolean {
-  try {
-    return Boolean(localStorage.getItem(DIRECT_VAULT_STORAGE_KEY));
-  } catch {
-    return false;
-  }
-}
-
-export async function saveDirectVault(
-  passcode: string,
-  config: DirectVaultConfig
-): Promise<void> {
-  const trimmed = passcode.trim();
-  if (trimmed.length < 4) {
-    throw new Error('Passcode must be at least 4 characters.');
-  }
-  const salt = crypto.getRandomValues(new Uint8Array(16));
-  const iv = crypto.getRandomValues(new Uint8Array(12));
-  const key = await deriveAesKey(trimmed, salt);
-  const enc = new TextEncoder();
-  const plainBytes = enc.encode(JSON.stringify(config));
-  const cipherBuf = await crypto.subtle.encrypt(
-    { name: 'AES-GCM', iv: iv as BufferSource },
-    key,
-    plainBytes
-  );
-  const envelope: EncryptedVaultEnvelope = {
-    version: 1,
-    salt: bytesToBase64(salt),
-    iv: bytesToBase64(iv),
-    ciphertext: bytesToBase64(new Uint8Array(cipherBuf)),
-  };
-  localStorage.setItem(DIRECT_VAULT_STORAGE_KEY, JSON.stringify(envelope));
-}
-
-export async function unlockDirectVault(passcode: string): Promise<DirectVaultConfig> {
-  const raw = localStorage.getItem(DIRECT_VAULT_STORAGE_KEY);
-  if (!raw) {
-    throw new Error('No direct vault found on this device.');
-  }
-  const envelope = JSON.parse(raw) as EncryptedVaultEnvelope;
-  if (!envelope?.salt || !envelope?.iv || !envelope?.ciphertext) {
-    throw new Error('Vault data is corrupted.');
-  }
-  const salt = base64ToBytes(envelope.salt);
-  const iv = base64ToBytes(envelope.iv);
-  const ciphertext = base64ToBytes(envelope.ciphertext);
-  const key = await deriveAesKey(passcode, salt);
-  let plainBuf: ArrayBuffer;
-  try {
-    plainBuf = await crypto.subtle.decrypt(
-      { name: 'AES-GCM', iv: iv as BufferSource },
-      key,
-      ciphertext as BufferSource
-    );
-  } catch {
-    throw new Error('Invalid local device passcode.');
-  }
-  const dec = new TextDecoder();
-  const parsed = JSON.parse(dec.decode(plainBuf)) as Partial<DirectVaultConfig>;
   return {
     activeProvider:
       parsed.activeProvider === 'gemini' ||
@@ -183,16 +72,96 @@ export async function unlockDirectVault(passcode: string): Promise<DirectVaultCo
         ...(parsed.providers?.custom || {}),
       },
     },
-    presets: Array.isArray(parsed.presets) ? parsed.presets : DEFAULT_DIRECT_CONFIG.presets,
+    presets: Array.isArray(parsed.presets) ? parsed.presets : [...DEFAULT_DIRECT_CONFIG.presets],
   };
 }
 
-export function clearDirectVault(): void {
+/**
+ * Safely parse a fetch Response as JSON without throwing
+ * "Unexpected token '<', \"<!doctype\"... is not valid JSON" on static/APK hosts.
+ */
+export async function safeParseJsonResponse<T = Record<string, unknown>>(
+  res: Response,
+  fallbackError = 'সার্ভার JSON রেসপন্স দেয়নি।'
+): Promise<T> {
+  const ct = (res.headers.get('content-type') || '').toLowerCase();
+  const raw = await res.text();
+  const trimmed = raw.trim();
+  if (!ct.includes('json') && (trimmed.startsWith('<!') || trimmed.startsWith('<html'))) {
+    throw new Error(fallbackError);
+  }
   try {
+    return JSON.parse(raw) as T;
+  } catch {
+    throw new Error(fallbackError);
+  }
+}
+
+export function loadApiRoutingMode(): ApiRoutingMode {
+  try {
+    const raw = localStorage.getItem(API_ROUTING_MODE_KEY);
+    if (raw === 'direct' || raw === 'auto' || raw === 'server') return raw;
+  } catch {
+    // Ignore storage read errors
+  }
+  return 'direct';
+}
+
+export function saveApiRoutingMode(mode: ApiRoutingMode): void {
+  try {
+    localStorage.setItem(API_ROUTING_MODE_KEY, mode);
+  } catch {
+    // Ignore storage write errors
+  }
+}
+
+/** Passwordless per-user BYOK storage (strictly on this user's own device) */
+export function loadOpenDirectConfig(): DirectVaultConfig {
+  try {
+    const raw = localStorage.getItem(BYOK_CONFIG_STORAGE_KEY);
+    if (!raw) return normalizeDirectConfig(null);
+    return normalizeDirectConfig(JSON.parse(raw) as Partial<DirectVaultConfig>);
+  } catch {
+    return normalizeDirectConfig(null);
+  }
+}
+
+export function saveOpenDirectConfig(config: DirectVaultConfig): void {
+  try {
+    localStorage.setItem(BYOK_CONFIG_STORAGE_KEY, JSON.stringify(normalizeDirectConfig(config)));
+  } catch {
+    // Ignore storage write errors
+  }
+}
+
+export function clearOpenDirectConfig(): void {
+  try {
+    localStorage.removeItem(BYOK_CONFIG_STORAGE_KEY);
     localStorage.removeItem(DIRECT_VAULT_STORAGE_KEY);
   } catch {
     // Ignore storage errors
   }
+}
+
+// Keep legacy helper exports so existing imports remain type-safe
+export function hasDirectVault(): boolean {
+  try {
+    return Boolean(localStorage.getItem(BYOK_CONFIG_STORAGE_KEY));
+  } catch {
+    return false;
+  }
+}
+
+export async function saveDirectVault(_passcode: string, config: DirectVaultConfig): Promise<void> {
+  saveOpenDirectConfig(config);
+}
+
+export async function unlockDirectVault(_passcode: string): Promise<DirectVaultConfig> {
+  return loadOpenDirectConfig();
+}
+
+export function clearDirectVault(): void {
+  clearOpenDirectConfig();
 }
 
 export function validatePublicHttpsUrlClient(rawUrl: string): string | null {
@@ -257,10 +226,10 @@ export async function callDirectProvider(opts: {
   const apiKey = entry.apiKey.trim();
   const model = (opts.modelOverride || entry.model || DEFAULT_DIRECT_CONFIG.providers[provider].model).trim();
   if (!apiKey) {
-    throw new Error(`${provider.toUpperCase()} API key is not set in Direct Vault.`);
+    throw new Error(`${provider.toUpperCase()} API কী দেওয়া নেই — API Settings-এ গিয়ে আপনার নিজের কী দিন।`);
   }
   if (!model) {
-    throw new Error(`${provider.toUpperCase()} model ID is not set.`);
+    throw new Error(`${provider.toUpperCase()} Model ID দেওয়া নেই।`);
   }
 
   const images = (opts.imageDataUrls || [])
@@ -286,10 +255,10 @@ export async function callDirectProvider(opts: {
         generationConfig: { responseMimeType: 'application/json' },
       }),
     });
-    const json = (await res.json()) as {
+    const json = await safeParseJsonResponse<{
       candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
       error?: { message?: string };
-    };
+    }>(res, 'Gemini API থেকে সঠিক JSON আসেনি।');
     if (!res.ok) {
       throw new Error(json.error?.message || `Gemini direct API returned ${res.status}`);
     }
@@ -297,7 +266,7 @@ export async function callDirectProvider(opts: {
       ?.map((p) => p.text || '')
       .join('\n')
       .trim();
-    if (!text) throw new Error('Gemini returned an empty response.');
+    if (!text) throw new Error('Gemini খালি উত্তর দিয়েছে।');
     return { text: extractJsonObject(text), provider, model };
   }
 
@@ -324,10 +293,10 @@ export async function callDirectProvider(opts: {
         messages: [{ role: 'user', content }],
       }),
     });
-    const json = (await res.json()) as {
+    const json = await safeParseJsonResponse<{
       content?: Array<{ type?: string; text?: string }>;
       error?: { message?: string };
-    };
+    }>(res, 'Claude API থেকে সঠিক JSON আসেনি।');
     if (!res.ok) {
       throw new Error(json.error?.message || `Claude direct API returned ${res.status}`);
     }
@@ -336,7 +305,7 @@ export async function callDirectProvider(opts: {
       .map((c) => c.text)
       .join('\n')
       .trim();
-    if (!text) throw new Error('Claude returned an empty response.');
+    if (!text) throw new Error('Claude খালি উত্তর দিয়েছে।');
     return { text: extractJsonObject(text), provider, model };
   }
 
@@ -344,7 +313,7 @@ export async function callDirectProvider(opts: {
   if (provider === 'custom') {
     const safeBase = validatePublicHttpsUrlClient(entry.baseUrl);
     if (!safeBase) {
-      throw new Error('Custom API Base URL must be a valid public https:// URL.');
+      throw new Error('Custom API Base URL অবশ্যই একটি পাবলিক https:// URL হতে হবে।');
     }
     endpoint = safeBase.endsWith('/chat/completions')
       ? safeBase
@@ -381,15 +350,15 @@ export async function callDirectProvider(opts: {
     },
     body: JSON.stringify(body),
   });
-  const json = (await res.json()) as {
+  const json = await safeParseJsonResponse<{
     choices?: Array<{ message?: { content?: string } }>;
     error?: { message?: string };
-  };
+  }>(res, `${provider.toUpperCase()} API থেকে সঠিক JSON আসেনি।`);
   if (!res.ok) {
     throw new Error(json.error?.message || `${provider.toUpperCase()} direct API returned ${res.status}`);
   }
   const text = json.choices?.[0]?.message?.content?.trim();
-  if (!text) throw new Error(`${provider.toUpperCase()} returned an empty response.`);
+  if (!text) throw new Error(`${provider.toUpperCase()} খালি উত্তর দিয়েছে।`);
   return { text: extractJsonObject(text), provider, model };
 }
 

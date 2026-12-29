@@ -69,17 +69,22 @@ import {
   DirectVaultConfig,
   isDirectProviderReady,
   loadApiRoutingMode,
+  loadOpenDirectConfig,
+  safeParseJsonResponse,
   saveApiRoutingMode,
 } from './lib/directApiVault';
 import {
   checkForAppUpdate,
+  getNotificationPermissionState,
   loadAutoCheckEnabled,
   loadDismissedVersion,
   loadNotifyEnabled,
+  loadPermissionPromptSeen,
   RemoteUpdateManifest,
   saveDismissedVersion,
   triggerUpdateNotification,
 } from './lib/appUpdater';
+import { AppPermissionsModal } from './components/AppPermissionsModal';
 import { subscribeToLiveAppUpdates } from './lib/firebaseUpdater';
 import { BuildHubPanel } from './components/BuildHubPanel';
 import { ExportModal } from './components/ExportModal';
@@ -414,11 +419,15 @@ export default function App() {
   });
   const [adminToken, setAdminToken] = useState<string | null>(null);
   const [routingMode, setRoutingMode] = useState<ApiRoutingMode>(() => loadApiRoutingMode());
-  const [directConfig, setDirectConfig] = useState<DirectVaultConfig | null>(null);
-  const [directPasscode, setDirectPasscode] = useState<string | null>(null);
+  const [directConfig, setDirectConfig] = useState<DirectVaultConfig | null>(() => loadOpenDirectConfig());
+  const [directPasscode, setDirectPasscode] = useState<string | null>('open-byok');
   const [availableUpdate, setAvailableUpdate] = useState<RemoteUpdateManifest | null>(null);
   const [livePushStatus, setLivePushStatus] = useState<'connecting' | 'live' | 'error'>('connecting');
   const [latestRemoteUpdate, setLatestRemoteUpdate] = useState<RemoteUpdateManifest | null>(null);
+  const [showPermissionsModal, setShowPermissionsModal] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    return !loadPermissionPromptSeen() && getNotificationPermissionState() === 'default';
+  });
   const notifiedVersionRef = useRef<string>('');
   useEffect(() => {
     saveApiRoutingMode(routingMode);
@@ -430,7 +439,10 @@ export default function App() {
         if (!hasUpdate) return;
         if (loadDismissedVersion() === manifest.version && !manifest.mandatory) return;
         setAvailableUpdate(manifest);
-        if (loadNotifyEnabled() && notifiedVersionRef.current !== manifest.version) {
+        if (
+          (loadNotifyEnabled() || getNotificationPermissionState() === 'granted') &&
+          notifiedVersionRef.current !== manifest.version
+        ) {
           notifiedVersionRef.current = manifest.version;
           triggerUpdateNotification(manifest);
         }
@@ -714,23 +726,27 @@ export default function App() {
 
       try {
         let computedPlan: InBetweenPlan;
-        if (engine === 'gemini' && navigator.onLine) {
-          const res = await fetch('/api/inbetween/generate', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              provider: onlineProvider,
-              firstFrame: firstFrameUrl,
-              lastFrame: lastFrameUrl,
-              frameCount: targetFrameCount,
-              fps,
-              preserveShape: true,
-              principles,
-            }),
-          });
-          const data = await res.json();
-          if (!res.ok) throw new Error(data.error || `Server error ${res.status}`);
-          computedPlan = data as InBetweenPlan;
+        if (engine === 'gemini' && navigator.onLine && routingMode !== 'direct') {
+          try {
+            const res = await fetch('/api/inbetween/generate', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                provider: onlineProvider,
+                firstFrame: firstFrameUrl,
+                lastFrame: lastFrameUrl,
+                frameCount: targetFrameCount,
+                fps,
+                preserveShape: true,
+                principles,
+              }),
+            });
+            const data = await safeParseJsonResponse<InBetweenPlan & { error?: string }>(res);
+            if (!res.ok) throw new Error(data.error || `Server error ${res.status}`);
+            computedPlan = data as InBetweenPlan;
+          } catch {
+            computedPlan = buildLocalInBetweenPlan(targetFrameCount, principles, true);
+          }
         } else {
           computedPlan = buildLocalInBetweenPlan(targetFrameCount, principles, true);
         }
@@ -1127,28 +1143,43 @@ export default function App() {
 
       if (inbetweenRenderMode === 'anime-pencil') {
         let animePlan: AnimePencilPlan;
-        if (engineMode === 'online' && navigator.onLine) {
-          const res = await fetch('/api/inbetween/anime-pencil', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              provider: onlineProvider,
-              firstFrame: urlA,
-              lastFrame: urlB,
-              frameCount: count,
-              pencilStyle,
-              principles,
-              mode: 'inbetween',
-            }),
-          });
-          const data = await res.json();
-          if (!res.ok) {
-            throw new Error(data.error || `Server error ${res.status}`);
-          }
-          animePlan = data as AnimePencilPlan;
-          if (animePlan.recommendedPrinciples && animePlan.recommendedPrinciples.length > 0) {
-            usedPrinciples = animePlan.recommendedPrinciples;
-            setPrinciples(usedPrinciples);
+        if (engineMode === 'online' && navigator.onLine && routingMode !== 'direct') {
+          try {
+            const res = await fetch('/api/inbetween/anime-pencil', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                provider: onlineProvider,
+                firstFrame: urlA,
+                lastFrame: urlB,
+                frameCount: count,
+                pencilStyle,
+                principles,
+                mode: 'inbetween',
+              }),
+            });
+            const data = await safeParseJsonResponse<AnimePencilPlan & { error?: string }>(res);
+            if (!res.ok) {
+              throw new Error(data.error || `Server error ${res.status}`);
+            }
+            animePlan = data as AnimePencilPlan;
+            if (animePlan.recommendedPrinciples && animePlan.recommendedPrinciples.length > 0) {
+              usedPrinciples = animePlan.recommendedPrinciples;
+              setPrinciples(usedPrinciples);
+            }
+          } catch {
+            if (autoPrinciples) {
+              const analyzed = await analyzeFramePairForPrinciples(urlA, urlB);
+              usedPrinciples = analyzed.principles;
+              setPrinciples(usedPrinciples);
+            }
+            animePlan = await buildLocalAnimeInBetweenPlan(
+              urlA,
+              urlB,
+              count,
+              usedPrinciples,
+              pencilStyle
+            );
           }
         } else {
           if (autoPrinciples) {
@@ -1220,7 +1251,7 @@ export default function App() {
                 principles,
               }),
             });
-            const data = await res.json();
+            const data = await safeParseJsonResponse<InBetweenPlan & { error?: string }>(res);
             if (!res.ok) throw new Error(data.error || `Server error ${res.status}`);
             computedPlan = data as InBetweenPlan;
             if (computedPlan.recommendedPrinciples && computedPlan.recommendedPrinciples.length > 0) {
@@ -1683,7 +1714,7 @@ Preferred art style: ${drawStyle}.`;
               },
             }),
           });
-          const serverData = (await res.json()) as DirectorResponse & { error?: string };
+          const serverData = await safeParseJsonResponse<DirectorResponse & { error?: string }>(res);
           if (!res.ok) {
             throw new Error(serverData.error || 'Assistant request failed');
           }
@@ -1955,6 +1986,10 @@ Preferred art style: ${drawStyle}.`;
 
   return (
     <div className="h-screen w-screen overflow-hidden flex flex-col bg-[#B8B8B8] text-[#18181B]">
+      {/* First-launch Notification & APK Install Permissions Modal */}
+      {showPermissionsModal && (
+        <AppPermissionsModal onClose={() => setShowPermissionsModal(false)} />
+      )}
       {/* In-App Update Notification Banner */}
       {availableUpdate && (
         <div className="shrink-0 px-3 py-2 bg-[#0F172A] border-b border-amber-400/40 text-white flex flex-wrap items-center justify-between gap-2 z-50">
