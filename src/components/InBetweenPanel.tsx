@@ -108,11 +108,37 @@ export function InBetweenPanel({
   }, [firstFrameUrl, lastFrameUrl, localPreviewFrames]);
 
   useEffect(() => {
+    previewSequence.forEach((f) => {
+      if (!f.dataUrl) return;
+      const img = new Image();
+      img.decoding = 'async';
+      img.src = f.dataUrl;
+      if (typeof img.decode === 'function') {
+        img.decode().catch(() => {});
+      }
+    });
+  }, [previewSequence]);
+
+  useEffect(() => {
     if (!isPlaying || previewSequence.length < 2) return;
-    const timer = window.setInterval(() => {
-      setPreviewIdx((i) => (i + 1) % previewSequence.length);
-    }, Math.max(33, Math.round(1000 / fps)));
-    return () => window.clearInterval(timer);
+    let rafId = 0;
+    let lastTime = performance.now();
+    let elapsedMs = 0;
+    const frameMs = Math.max(16, 1000 / Math.max(1, fps));
+
+    const tick = (now: number) => {
+      elapsedMs += Math.min(200, Math.max(0, now - lastTime));
+      lastTime = now;
+      if (elapsedMs >= frameMs) {
+        const steps = Math.floor(elapsedMs / frameMs);
+        elapsedMs -= steps * frameMs;
+        setPreviewIdx((i) => (i + steps) % previewSequence.length);
+      }
+      rafId = window.requestAnimationFrame(tick);
+    };
+
+    rafId = window.requestAnimationFrame(tick);
+    return () => window.cancelAnimationFrame(rafId);
   }, [isPlaying, fps, previewSequence.length]);
 
   const togglePrinciple = (id: string, defaultWeight: number) => {

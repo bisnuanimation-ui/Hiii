@@ -859,15 +859,61 @@ export default function App() {
     [timelineFrames]
   );
 
+  // Pre-decode timeline frames so playback stays crisp and stutter-free
+  useEffect(() => {
+    if (timelineFrames.length === 0) return;
+    timelineFrames.forEach((frame) => {
+      if (!frame.dataUrl) return;
+      const img = new Image();
+      img.decoding = 'async';
+      img.src = frame.dataUrl;
+      if (typeof img.decode === 'function') {
+        img.decode().catch(() => {});
+      }
+    });
+  }, [timelineFrames]);
+
+  const timelineFramesRef = useRef(timelineFrames);
+  timelineFramesRef.current = timelineFrames;
+  const activeFrameIdxRef = useRef(clampedIdx);
+  activeFrameIdxRef.current = clampedIdx;
+
   useEffect(() => {
     if (!isPlaying || timelineFrames.length < 2) return;
-    const durUnits = Math.max(1, activeFrame.duration || 1);
-    const delayMs = Math.max(33, Math.round((1000 / fps) * durUnits));
-    const timer = window.setTimeout(() => {
-      setActiveFrameIdx((prev) => (prev + 1) % timelineFrames.length);
-    }, delayMs);
-    return () => window.clearTimeout(timer);
-  }, [activeFrame.duration, activeFrameIdx, fps, isPlaying, timelineFrames.length]);
+    let rafId = 0;
+    let lastTime = performance.now();
+    let elapsedMs = 0;
+
+    const tick = (now: number) => {
+      const frames = timelineFramesRef.current;
+      if (frames.length < 2) return;
+      const dt = Math.min(200, Math.max(0, now - lastTime));
+      lastTime = now;
+      elapsedMs += dt;
+
+      let idx = activeFrameIdxRef.current % frames.length;
+      const baseFrameMs = 1000 / Math.max(1, fps);
+      let frameDurationMs = Math.max(16, baseFrameMs * Math.max(1, frames[idx]?.duration || 1));
+
+      let advanced = false;
+      while (elapsedMs >= frameDurationMs) {
+        elapsedMs -= frameDurationMs;
+        idx = (idx + 1) % frames.length;
+        frameDurationMs = Math.max(16, baseFrameMs * Math.max(1, frames[idx]?.duration || 1));
+        advanced = true;
+      }
+
+      if (advanced) {
+        activeFrameIdxRef.current = idx;
+        setActiveFrameIdx(idx);
+      }
+
+      rafId = window.requestAnimationFrame(tick);
+    };
+
+    rafId = window.requestAnimationFrame(tick);
+    return () => window.cancelAnimationFrame(rafId);
+  }, [fps, isPlaying, timelineFrames.length]);
 
   useEffect(() => {
     const el = audioElRef.current;
