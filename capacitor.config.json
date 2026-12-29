@@ -1,0 +1,15 @@
+{
+  "appId": "com.komaflow.studio",
+  "appName": "KomaFlow Studio",
+  "webDir": "dist",
+  "server": {
+    "androidScheme": "https",
+    "cleartext": false
+  },
+  "android": {
+    "allowMixedContent": false,
+    "backgroundColor": "#141519",
+    "captureInput": true,
+    "webContentsDebuggingEnabled": false
+  }
+}

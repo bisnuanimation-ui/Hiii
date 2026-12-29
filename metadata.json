@@ -1,0 +1,6 @@
+{
+  "name": "KomaFlow Studio",
+  "description": "Mobile-first 2D drawing and animation studio with ibisPaint-inspired layers, stabilizer brushes, GPU color grading, and shape-preserving Gemini keyframe in-betweening.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

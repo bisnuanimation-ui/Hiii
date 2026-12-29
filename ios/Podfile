@@ -1,0 +1,33 @@
+platform :ios, '16.0'
+use_frameworks! :linkage => :static
+
+# Secrets are injected via untracked Config/Secrets.xcconfig or CI environment variables.
+# Never commit GEMINI_API_KEY into the iOS bundle — route Gemini calls through your backend proxy.
+
+target 'KomaFlowStudio' do
+  # Networking to server-side Gemini in-betweening proxy
+  pod 'Alamofire', '~> 5.10'
+
+  # Fast local keyframe storage & offline cache
+  pod 'GRDB.swift', '~> 7.0'
+
+  # Vector & animation guide rendering
+  pod 'SVGKit', '~> 3.0'
+
+  # On-device GPU rendering uses Apple's native Metal, CoreImage, and MetalKit frameworks
+  # (linked automatically in Xcode Build Phases — no third-party GPU wrapper required).
+
+  target 'KomaFlowStudioTests' do
+    inherit! :search_paths
+  end
+end
+
+post_install do |installer|
+  installer.pods_project.targets.each do |target|
+    target.build_configurations.each do |config|
+      config.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] = '16.0'
+      config.build_settings['SWIFT_STRICT_CONCURRENCY'] = 'complete'
+      config.build_settings['OTHER_SWIFT_FLAGS'] ||= ['$(inherited)', '-warnings-as-errors']
+    end
+  end
+end
