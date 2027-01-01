@@ -8,15 +8,25 @@ export interface DirectProviderEntry {
   baseUrl: string;
 }
 
+export interface DirectConnectionStatus {
+  model: string;
+  at: string;
+  latencyMs?: number;
+}
+
 export interface DirectVaultConfig {
   activeProvider: OnlineProvider;
   providers: Record<OnlineProvider, DirectProviderEntry>;
   presets: CustomModelPreset[];
+  lastConnected?: Partial<Record<OnlineProvider, DirectConnectionStatus>>;
 }
 
 export const API_ROUTING_MODE_KEY = 'komaflow_api_routing_mode_v1';
 const DIRECT_VAULT_STORAGE_KEY = 'komaflow_direct_vault_v1';
 const BYOK_CONFIG_STORAGE_KEY = 'komaflow_byok_config_v1';
+const BYOK_IDB_NAME = 'komaflow_byok_db';
+const BYOK_IDB_STORE = 'vault';
+const BYOK_IDB_KEY = 'config';
 
 export const DEFAULT_DIRECT_CONFIG: DirectVaultConfig = {
   activeProvider: 'gemini',
@@ -31,6 +41,7 @@ export const DEFAULT_DIRECT_CONFIG: DirectVaultConfig = {
     { id: 'd-claude-sonnet', label: 'Claude Sonnet 4', provider: 'claude', model: 'claude-sonnet-4-20250514' },
     { id: 'd-openai-4o-mini', label: 'GPT-4o Mini', provider: 'openai', model: 'gpt-4o-mini' },
   ],
+  lastConnected: {},
 };
 
 function normalizeDirectConfig(parsed?: Partial<DirectVaultConfig> | null): DirectVaultConfig {
@@ -44,6 +55,7 @@ function normalizeDirectConfig(parsed?: Partial<DirectVaultConfig> | null): Dire
         custom: { ...DEFAULT_DIRECT_CONFIG.providers.custom },
       },
       presets: [...DEFAULT_DIRECT_CONFIG.presets],
+      lastConnected: {},
     };
   }
   return {
@@ -73,7 +85,107 @@ function normalizeDirectConfig(parsed?: Partial<DirectVaultConfig> | null): Dire
       },
     },
     presets: Array.isArray(parsed.presets) ? parsed.presets : [...DEFAULT_DIRECT_CONFIG.presets],
+    lastConnected:
+      parsed.lastConnected && typeof parsed.lastConnected === 'object'
+        ? { ...parsed.lastConnected }
+        : {},
   };
+}
+
+function countSavedKeys(config: DirectVaultConfig): number {
+  let count = 0;
+  for (const id of ['gemini', 'claude', 'openai', 'custom'] as OnlineProvider[]) {
+    if (config.providers[id]?.apiKey?.trim()) count += 1;
+  }
+  return count;
+}
+
+function openByokIdb(): Promise<IDBDatabase | null> {
+  return new Promise((resolve) => {
+    if (typeof window === 'undefined' || !('indexedDB' in window)) {
+      resolve(null);
+      return;
+    }
+    try {
+      const req = window.indexedDB.open(BYOK_IDB_NAME, 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(BYOK_IDB_STORE)) {
+          db.createObjectStore(BYOK_IDB_STORE);
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+async function writeByokIdb(config: DirectVaultConfig): Promise<void> {
+  const db = await openByokIdb();
+  if (!db) return;
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction(BYOK_IDB_STORE, 'readwrite');
+      tx.objectStore(BYOK_IDB_STORE).put(config, BYOK_IDB_KEY);
+      tx.oncomplete = () => {
+        db.close();
+        resolve();
+      };
+      tx.onerror = () => {
+        db.close();
+        resolve();
+      };
+    } catch {
+      db.close();
+      resolve();
+    }
+  });
+}
+
+async function readByokIdb(): Promise<DirectVaultConfig | null> {
+  const db = await openByokIdb();
+  if (!db) return null;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(BYOK_IDB_STORE, 'readonly');
+      const req = tx.objectStore(BYOK_IDB_STORE).get(BYOK_IDB_KEY);
+      req.onsuccess = () => {
+        db.close();
+        resolve(req.result ? normalizeDirectConfig(req.result as Partial<DirectVaultConfig>) : null);
+      };
+      req.onerror = () => {
+        db.close();
+        resolve(null);
+      };
+    } catch {
+      db.close();
+      resolve(null);
+    }
+  });
+}
+
+async function clearByokIdb(): Promise<void> {
+  const db = await openByokIdb();
+  if (!db) return;
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction(BYOK_IDB_STORE, 'readwrite');
+      tx.objectStore(BYOK_IDB_STORE).delete(BYOK_IDB_KEY);
+      tx.oncomplete = () => {
+        db.close();
+        resolve();
+      };
+      tx.onerror = () => {
+        db.close();
+        resolve();
+      };
+    } catch {
+      db.close();
+      resolve();
+    }
+  });
 }
 
 /**
@@ -104,7 +216,7 @@ export function loadApiRoutingMode(): ApiRoutingMode {
   } catch {
     // Ignore storage read errors
   }
-  return 'direct';
+  return 'auto';
 }
 
 export function saveApiRoutingMode(mode: ApiRoutingMode): void {
@@ -126,12 +238,40 @@ export function loadOpenDirectConfig(): DirectVaultConfig {
   }
 }
 
+/**
+ * Hydrate BYOK config from both localStorage and IndexedDB so API keys remain
+ * reliably persisted on Android WebView/APK restarts.
+ */
+export async function loadOpenDirectConfigAsync(): Promise<DirectVaultConfig> {
+  const localCfg = loadOpenDirectConfig();
+  const idbCfg = await readByokIdb();
+  if (!idbCfg) {
+    if (countSavedKeys(localCfg) > 0) {
+      void writeByokIdb(localCfg);
+    }
+    return localCfg;
+  }
+  const localKeys = countSavedKeys(localCfg);
+  const idbKeys = countSavedKeys(idbCfg);
+  if (idbKeys > localKeys) {
+    try {
+      localStorage.setItem(BYOK_CONFIG_STORAGE_KEY, JSON.stringify(idbCfg));
+    } catch {
+      // Ignore storage write errors
+    }
+    return idbCfg;
+  }
+  return localCfg;
+}
+
 export function saveOpenDirectConfig(config: DirectVaultConfig): void {
+  const normalized = normalizeDirectConfig(config);
   try {
-    localStorage.setItem(BYOK_CONFIG_STORAGE_KEY, JSON.stringify(normalizeDirectConfig(config)));
+    localStorage.setItem(BYOK_CONFIG_STORAGE_KEY, JSON.stringify(normalized));
   } catch {
     // Ignore storage write errors
   }
+  void writeByokIdb(normalized);
 }
 
 export function clearOpenDirectConfig(): void {
@@ -141,6 +281,12 @@ export function clearOpenDirectConfig(): void {
   } catch {
     // Ignore storage errors
   }
+  void clearByokIdb();
+}
+
+export function hasAnyDirectApiKey(config: DirectVaultConfig | null): boolean {
+  if (!config) return false;
+  return countSavedKeys(config) > 0;
 }
 
 // Keep legacy helper exports so existing imports remain type-safe
@@ -157,7 +303,7 @@ export async function saveDirectVault(_passcode: string, config: DirectVaultConf
 }
 
 export async function unlockDirectVault(_passcode: string): Promise<DirectVaultConfig> {
-  return loadOpenDirectConfig();
+  return loadOpenDirectConfigAsync();
 }
 
 export function clearDirectVault(): void {
@@ -223,8 +369,34 @@ export async function callDirectProvider(opts: {
 }): Promise<{ text: string; provider: OnlineProvider; model: string }> {
   const provider = opts.provider || opts.config.activeProvider;
   const entry = opts.config.providers[provider];
+  const model = (opts.modelOverride || entry?.model || DEFAULT_DIRECT_CONFIG.providers[provider].model).trim();
+
+  // Route all Gemini API calls through the server so they use process.env.GEMINI_API_KEY
+  if (provider === 'gemini') {
+    const res = await fetch('/api/gemini/generate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        modelOverride: model || undefined,
+        systemInstruction: opts.systemInstruction,
+        promptText: opts.promptText,
+        imageDataUrls: opts.imageDataUrls || [],
+      }),
+    });
+    const json = await safeParseJsonResponse<{
+      text?: string;
+      model?: string;
+      error?: string;
+    }>(res, 'Gemini server API থেকে সঠিক JSON আসেনি।');
+    if (!res.ok) {
+      throw new Error(json.error || `Gemini server API returned ${res.status}`);
+    }
+    const text = json.text?.trim();
+    if (!text) throw new Error('Gemini খালি উত্তর দিয়েছে।');
+    return { text: extractJsonObject(text), provider: 'gemini', model: json.model || model };
+  }
+
   const apiKey = entry.apiKey.trim();
-  const model = (opts.modelOverride || entry.model || DEFAULT_DIRECT_CONFIG.providers[provider].model).trim();
   if (!apiKey) {
     throw new Error(`${provider.toUpperCase()} API কী দেওয়া নেই — API Settings-এ গিয়ে আপনার নিজের কী দিন।`);
   }
@@ -235,40 +407,6 @@ export async function callDirectProvider(opts: {
   const images = (opts.imageDataUrls || [])
     .map(parseImageDataUrl)
     .filter((x): x is { mime_type: string; data: string } => Boolean(x));
-
-  if (provider === 'gemini') {
-    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-      model
-    )}:generateContent?key=${encodeURIComponent(apiKey)}`;
-    const parts: Array<Record<string, unknown>> = [
-      ...images.map((img) => ({
-        inlineData: { mimeType: img.mime_type, data: img.data },
-      })),
-      { text: opts.promptText },
-    ];
-    const res = await fetch(endpoint, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        systemInstruction: { parts: [{ text: opts.systemInstruction }] },
-        contents: [{ role: 'user', parts }],
-        generationConfig: { responseMimeType: 'application/json' },
-      }),
-    });
-    const json = await safeParseJsonResponse<{
-      candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
-      error?: { message?: string };
-    }>(res, 'Gemini API থেকে সঠিক JSON আসেনি।');
-    if (!res.ok) {
-      throw new Error(json.error?.message || `Gemini direct API returned ${res.status}`);
-    }
-    const text = json.candidates?.[0]?.content?.parts
-      ?.map((p) => p.text || '')
-      .join('\n')
-      .trim();
-    if (!text) throw new Error('Gemini খালি উত্তর দিয়েছে।');
-    return { text: extractJsonObject(text), provider, model };
-  }
 
   if (provider === 'claude') {
     const content: Array<Record<string, unknown>> = [
@@ -367,6 +505,23 @@ export async function testDirectProvider(
   provider: OnlineProvider,
   modelOverride?: string
 ): Promise<{ ok: boolean; latencyMs: number; model: string }> {
+  if (provider === 'gemini') {
+    const res = await fetch('/api/gemini/test', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ modelOverride: modelOverride?.trim() || undefined }),
+    });
+    const json = await safeParseJsonResponse<{
+      ok?: boolean;
+      latencyMs?: number;
+      model?: string;
+      error?: string;
+    }>(res, 'Gemini server test failed.');
+    if (!res.ok || !json.ok) {
+      throw new Error(json.error || `Gemini test returned ${res.status}`);
+    }
+    return { ok: true, latencyMs: json.latencyMs ?? 0, model: json.model || modelOverride || 'gemini-helium' };
+  }
   const start = Date.now();
   const res = await callDirectProvider({
     config,
@@ -384,6 +539,7 @@ export function isDirectProviderReady(
 ): boolean {
   if (!config) return false;
   const target = provider || config.activeProvider;
+  if (target === 'gemini') return true;
   const entry = config.providers[target];
   if (!entry?.apiKey?.trim() || !entry?.model?.trim()) return false;
   if (target === 'custom') return Boolean(validatePublicHttpsUrlClient(entry.baseUrl));

@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useImperativeHandle, useRef, useState } from 'react';
 import {
   BrushSettings,
+  CameraPose,
   DirectorShapeType,
   DirectorVectorPath,
   DrawStyle,
@@ -16,9 +17,12 @@ import {
   ViewSettings,
 } from '../types/studio';
 import { computeArcPathPoints, loadImage } from '../lib/interpolation';
+import { FrameGuessResult } from '../lib/offlineFrameGuess';
 import { drawSmartText } from '../lib/smartText';
 import { drawStyledShape, drawVectorPaths } from '../lib/studioArtRenderer';
-import { Minus, Plus, RotateCcw, RotateCw } from 'lucide-react';
+
+const MIN_ZOOM = 0.15;
+const MAX_ZOOM = 16;
 
 export interface StudioCanvasHandle {
   exportCompositeDataUrl: (transparent?: boolean) => string;
@@ -58,6 +62,17 @@ export interface StudioCanvasHandle {
   canRedo: boolean;
   resetView: () => void;
   getLayerCanvasMap: () => Record<string, HTMLCanvasElement>;
+  cloneFrameBuffer: (
+    srcStorageKey: string,
+    destStorageKey: string,
+    layerIdMap: Record<string, string>
+  ) => void;
+  dropFrameBuffer: (storageKey: string) => void;
+  applyLayerImageToFrame: (
+    storageKey: string,
+    layerId: string,
+    dataUrl: string
+  ) => Promise<void>;
 }
 
 interface StudioCanvasProps {
@@ -83,6 +98,8 @@ interface StudioCanvasProps {
   onionPrevUrl?: string | null;
   onionNextUrl?: string | null;
   showOnionSkin: boolean;
+  frameGuess?: FrameGuessResult | null;
+  showFrameGuess?: boolean;
   showMotionArc: boolean;
   plan?: InBetweenPlan | null;
   firstCentroid?: { x: number; y: number } | null;
@@ -93,6 +110,11 @@ interface StudioCanvasProps {
   onHistoryChange?: (canUndo: boolean, canRedo: boolean) => void;
   initialActiveImage?: string | null;
   activeFrameKey: string;
+  /** Stable per-frame key (projectId::frameId) used to isolate layer pixels per frame */
+  frameStorageKey?: string;
+  cameraPose?: CameraPose | null;
+  cameraViewMode?: boolean;
+  showCameraFrame?: boolean;
 }
 
 interface HistoryEntry {
@@ -358,6 +380,8 @@ export const StudioCanvas = React.forwardRef<StudioCanvasHandle, StudioCanvasPro
       onionPrevUrl,
       onionNextUrl,
       showOnionSkin,
+      frameGuess = null,
+      showFrameGuess = false,
       showMotionArc,
       plan,
       firstCentroid,
@@ -368,14 +392,21 @@ export const StudioCanvas = React.forwardRef<StudioCanvasHandle, StudioCanvasPro
       onHistoryChange,
       initialActiveImage,
       activeFrameKey,
+      frameStorageKey,
+      cameraPose = null,
+      cameraViewMode = false,
+      showCameraFrame = false,
     },
     ref
   ) => {
     const displayRef = useRef<HTMLCanvasElement | null>(null);
     const wrapperRef = useRef<HTMLDivElement | null>(null);
     const layerCanvasesRef = useRef<Record<string, HTMLCanvasElement>>({});
+    const frameBuffersRef = useRef<Record<string, Record<string, HTMLCanvasElement>>>({});
+    const loadedStorageKeyRef = useRef<string>('');
     const onionPrevImgRef = useRef<HTMLImageElement | null>(null);
     const onionNextImgRef = useRef<HTMLImageElement | null>(null);
+    const frameGuessImgRef = useRef<HTMLImageElement | null>(null);
 
     const historyRef = useRef<HistoryEntry[]>([]);
     const redoRef = useRef<HistoryEntry[]>([]);
@@ -408,6 +439,7 @@ export const StudioCanvas = React.forwardRef<StudioCanvasHandle, StudioCanvasPro
     // Quadratic Bézier midpoint smoothing state
     const bezierMidRef = useRef<{ x: number; y: number } | null>(null);
     const strokePointsRef = useRef<Array<{ x: number; y: number; p: number }>>([]);
+    const lastPressureRef = useRef<number>(0.85);
 
     // Two-finger pinch zoom & rotate state
     const pinchRef = useRef<{
@@ -555,6 +587,82 @@ export const StudioCanvas = React.forwardRef<StudioCanvasHandle, StudioCanvasPro
           drawShapeGeometry(ctx, mode, x1, y1, x2, y2);
           if (mode === 'bubble') ctx.fill();
           ctx.stroke();
+          ctx.restore();
+        }
+
+        // Offline Smart Frame-Guess deep amber-yellow guide overlay (12 Principles)
+        if (includeOverlays && showFrameGuess && frameGuess) {
+          ctx.save();
+          ctx.imageSmoothingEnabled = true;
+          ctx.imageSmoothingQuality = 'high';
+          // 1) Crisp, deep amber-gold silhouette ghost (clearly visible on white paper)
+          if (frameGuessImgRef.current) {
+            ctx.save();
+            ctx.globalAlpha = 0.88;
+            ctx.drawImage(frameGuessImgRef.current, 0, 0, canvasWidth, canvasHeight);
+            ctx.restore();
+          }
+
+          // 2) Crisp dashed deep-amber pose bounding box
+          const box = frameGuess.guessedBox;
+          const strokeScale = Math.max(1, canvasWidth / 640);
+          ctx.save();
+          ctx.translate(box.cx, box.cy);
+          ctx.rotate(box.angleRad);
+          ctx.strokeStyle = 'rgba(180, 83, 9, 0.92)';
+          ctx.fillStyle = 'rgba(217, 119, 6, 0.08)';
+          ctx.lineWidth = 1.9 * strokeScale;
+          ctx.setLineDash([7 * strokeScale, 5 * strokeScale]);
+          ctx.fillRect(-box.w / 2, -box.h / 2, box.w, box.h);
+          ctx.strokeRect(-box.w / 2, -box.h / 2, box.w, box.h);
+          ctx.restore();
+
+          // 3) Smooth curved deep-amber arc trajectory (Prev -> Guessed -> Next)
+          const arcPts = frameGuess.arcPoints;
+          if (arcPts.length >= 2) {
+            ctx.save();
+            ctx.strokeStyle = 'rgba(180, 83, 9, 0.95)';
+            ctx.lineWidth = 2.4 * strokeScale;
+            ctx.setLineDash([6 * strokeScale, 5 * strokeScale]);
+            ctx.beginPath();
+            ctx.moveTo(arcPts[0].x, arcPts[0].y);
+            for (let i = 1; i < arcPts.length; i++) {
+              ctx.lineTo(arcPts[i].x, arcPts[i].y);
+            }
+            ctx.stroke();
+            ctx.setLineDash([]);
+
+            // Crisp spacing dots along arc
+            for (let i = 1; i < arcPts.length - 1; i += 2) {
+              ctx.fillStyle = 'rgba(217, 119, 6, 0.95)';
+              ctx.beginPath();
+              ctx.arc(arcPts[i].x, arcPts[i].y, 2.7 * strokeScale, 0, Math.PI * 2);
+              ctx.fill();
+            }
+
+            // Prev & Next anchor dots
+            for (const pt of [frameGuess.prevCenter, frameGuess.nextCenter]) {
+              ctx.fillStyle = '#F59E0B';
+              ctx.strokeStyle = '#451A03';
+              ctx.lineWidth = 1.7 * strokeScale;
+              ctx.beginPath();
+              ctx.arc(pt.x, pt.y, 4.8 * strokeScale, 0, Math.PI * 2);
+              ctx.fill();
+              ctx.stroke();
+            }
+
+            // Highlighted guessed breakdown center target
+            const gc = frameGuess.guessedCenter;
+            ctx.fillStyle = '#D97706';
+            ctx.strokeStyle = '#451A03';
+            ctx.lineWidth = 2.2 * strokeScale;
+            ctx.beginPath();
+            ctx.arc(gc.x, gc.y, 6.6 * strokeScale, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.stroke();
+            ctx.restore();
+          }
+
           ctx.restore();
         }
 
@@ -767,6 +875,48 @@ export const StudioCanvas = React.forwardRef<StudioCanvasHandle, StudioCanvasPro
           drawSmartText(ctx, smartText, canvasWidth, canvasHeight, true);
         }
 
+        // 2D Camera Frame Guide overlay (when editing full canvas with camera rig active)
+        if (includeOverlays && showCameraFrame && !cameraViewMode && cameraPose) {
+          const z = Math.max(0.2, cameraPose.zoom);
+          const camW = canvasWidth / z;
+          const camH = canvasHeight / z;
+          const cx = canvasWidth * (0.5 + cameraPose.panX);
+          const cy = canvasHeight * (0.5 + cameraPose.panY);
+          const strokeScale = Math.max(1, canvasWidth / 960);
+
+          ctx.save();
+          ctx.translate(cx, cy);
+          ctx.rotate((cameraPose.angleDeg * Math.PI) / 180);
+
+          ctx.strokeStyle = 'rgba(14, 165, 233, 0.92)';
+          ctx.lineWidth = 2.2 * strokeScale;
+          ctx.setLineDash([8 * strokeScale, 5 * strokeScale]);
+          ctx.strokeRect(-camW / 2, -camH / 2, camW, camH);
+          ctx.setLineDash([]);
+
+          // Crisp corner L-brackets
+          const corner = Math.min(camW, camH) * 0.08;
+          ctx.lineWidth = 3.2 * strokeScale;
+          ctx.strokeStyle = '#38BDF8';
+          const hw = camW / 2;
+          const hh = camH / 2;
+          ctx.beginPath();
+          ctx.moveTo(-hw, -hh + corner); ctx.lineTo(-hw, -hh); ctx.lineTo(-hw + corner, -hh);
+          ctx.moveTo(hw - corner, -hh); ctx.lineTo(hw, -hh); ctx.lineTo(hw, -hh + corner);
+          ctx.moveTo(-hw, hh - corner); ctx.lineTo(-hw, hh); ctx.lineTo(-hw + corner, hh);
+          ctx.moveTo(hw - corner, hh); ctx.lineTo(hw, hh); ctx.lineTo(hw, hh - corner);
+          ctx.stroke();
+
+          // Center reticle
+          const cross = 10 * strokeScale;
+          ctx.lineWidth = 1.6 * strokeScale;
+          ctx.beginPath();
+          ctx.moveTo(-cross, 0); ctx.lineTo(cross, 0);
+          ctx.moveTo(0, -cross); ctx.lineTo(0, cross);
+          ctx.stroke();
+          ctx.restore();
+        }
+
         ctx.restore();
       },
       [
@@ -775,10 +925,13 @@ export const StudioCanvas = React.forwardRef<StudioCanvasHandle, StudioCanvasPro
         brush.mirrorX,
         brush.opacity,
         brush.size,
+        cameraPose,
+        cameraViewMode,
         canvasHeight,
         canvasWidth,
         ensureLayerCanvas,
         firstCentroid,
+        frameGuess,
         guideMode,
         lastCentroid,
         layers,
@@ -787,6 +940,8 @@ export const StudioCanvas = React.forwardRef<StudioCanvasHandle, StudioCanvasPro
         rulerSettings.color,
         rulerSettings.ruler,
         rulerSettings.symmetry,
+        showCameraFrame,
+        showFrameGuess,
         showMotionArc,
         showOnionSkin,
         showPaperBg,
@@ -854,24 +1009,91 @@ export const StudioCanvas = React.forwardRef<StudioCanvasHandle, StudioCanvasPro
       };
     }, [onionNextUrl, onionPrevUrl, requestRedraw]);
 
-    // Load active frame image into active layer when switching timeline frame
+    // Load offline Smart Frame-Guess yellow guide image when computed
     useEffect(() => {
-      if (loadedFrameKeyRef.current === activeFrameKey) return;
-      loadedFrameKeyRef.current = activeFrameKey;
-      const targetLayer = ensureLayerCanvas(activeLayerId);
-      const ctx = targetLayer.getContext('2d')!;
-      ctx.clearRect(0, 0, canvasWidth, canvasHeight);
-      if (initialActiveImage) {
-        loadImage(initialActiveImage)
+      let active = true;
+      const url = frameGuess?.guideDataUrl;
+      if (url) {
+        loadImage(url)
           .then((img) => {
-            ctx.clearRect(0, 0, canvasWidth, canvasHeight);
-            ctx.drawImage(img, 0, 0, canvasWidth, canvasHeight);
+            if (!active) return;
+            frameGuessImgRef.current = img;
             requestRedraw();
           })
-          .catch(() => requestRedraw());
+          .catch(() => {
+            if (!active) return;
+            frameGuessImgRef.current = null;
+          });
       } else {
+        frameGuessImgRef.current = null;
         requestRedraw();
       }
+      return () => {
+        active = false;
+      };
+    }, [frameGuess?.guideDataUrl, requestRedraw]);
+
+    // Load/save independent per-frame layer buffers when switching frames or overwriting via revision
+    useEffect(() => {
+      if (loadedFrameKeyRef.current === activeFrameKey) return;
+      const prevFrameKey = loadedFrameKeyRef.current;
+      const prevStorageKey = loadedStorageKeyRef.current;
+      const nextStorageKey = frameStorageKey || activeFrameKey;
+      const isSameFrameOverwrite = Boolean(prevStorageKey && prevStorageKey === nextStorageKey && prevFrameKey !== activeFrameKey);
+
+      // 1) Snapshot ALL live layer canvases into previous frame's isolated buffer
+      if (prevStorageKey && !isSameFrameOverwrite) {
+        const snapshot: Record<string, HTMLCanvasElement> = {};
+        for (const [lid, srcCanvas] of Object.entries(layerCanvasesRef.current)) {
+          const clone = document.createElement('canvas');
+          clone.width = canvasWidth;
+          clone.height = canvasHeight;
+          clone.getContext('2d')?.drawImage(srcCanvas, 0, 0);
+          snapshot[lid] = clone;
+        }
+        frameBuffersRef.current[prevStorageKey] = snapshot;
+      }
+
+      loadedFrameKeyRef.current = activeFrameKey;
+      loadedStorageKeyRef.current = nextStorageKey;
+
+      // 2) Clear ALL live layer canvases completely so zero pixels bleed across frames
+      for (const existing of Object.values(layerCanvasesRef.current)) {
+        existing.getContext('2d')?.clearRect(0, 0, canvasWidth, canvasHeight);
+      }
+
+      const cached = !isSameFrameOverwrite ? frameBuffersRef.current[nextStorageKey] : undefined;
+      if (cached && Object.keys(cached).length > 0) {
+        // Restore this frame's own saved independent layers
+        for (const [lid, savedCanvas] of Object.entries(cached)) {
+          const dest = ensureLayerCanvas(lid);
+          const dctx = dest.getContext('2d')!;
+          dctx.clearRect(0, 0, canvasWidth, canvasHeight);
+          dctx.drawImage(savedCanvas, 0, 0, canvasWidth, canvasHeight);
+        }
+        requestRedraw();
+      } else {
+        // New frame or explicit revision overwrite (AI In-Between / Auto-Color / Multi-Agent)
+        if (isSameFrameOverwrite) {
+          delete frameBuffersRef.current[nextStorageKey];
+        }
+        const targetLayer = ensureLayerCanvas(activeLayerId);
+        const ctx = targetLayer.getContext('2d')!;
+        ctx.clearRect(0, 0, canvasWidth, canvasHeight);
+        if (initialActiveImage) {
+          loadImage(initialActiveImage)
+            .then((img) => {
+              if (loadedFrameKeyRef.current !== activeFrameKey) return;
+              ctx.clearRect(0, 0, canvasWidth, canvasHeight);
+              ctx.drawImage(img, 0, 0, canvasWidth, canvasHeight);
+              requestRedraw();
+            })
+            .catch(() => requestRedraw());
+        } else {
+          requestRedraw();
+        }
+      }
+
       historyRef.current = [];
       redoRef.current = [];
       syncHistoryState();
@@ -881,6 +1103,7 @@ export const StudioCanvas = React.forwardRef<StudioCanvasHandle, StudioCanvasPro
       canvasHeight,
       canvasWidth,
       ensureLayerCanvas,
+      frameStorageKey,
       initialActiveImage,
       requestRedraw,
       syncHistoryState,
@@ -901,6 +1124,9 @@ export const StudioCanvas = React.forwardRef<StudioCanvasHandle, StudioCanvasPro
       brush.kind,
       plan,
       brush.mirrorX,
+      cameraPose,
+      cameraViewMode,
+      showCameraFrame,
       requestRedraw,
     ]);
 
@@ -1196,6 +1422,48 @@ export const StudioCanvas = React.forwardRef<StudioCanvasHandle, StudioCanvasPro
           setOffset({ x: 0, y: 0 });
         },
         getLayerCanvasMap: () => layerCanvasesRef.current,
+        cloneFrameBuffer: (srcStorageKey, destStorageKey, layerIdMap) => {
+          const isCurrent = loadedStorageKeyRef.current === srcStorageKey;
+          const srcMap = isCurrent
+            ? layerCanvasesRef.current
+            : frameBuffersRef.current[srcStorageKey];
+          if (!srcMap) return;
+          const cloned: Record<string, HTMLCanvasElement> = {};
+          for (const [oldId, newId] of Object.entries(layerIdMap)) {
+            const srcCanvas = srcMap[oldId];
+            if (!srcCanvas) continue;
+            const c = document.createElement('canvas');
+            c.width = canvasWidth;
+            c.height = canvasHeight;
+            c.getContext('2d')?.drawImage(srcCanvas, 0, 0, canvasWidth, canvasHeight);
+            cloned[newId] = c;
+          }
+          frameBuffersRef.current[destStorageKey] = cloned;
+        },
+        dropFrameBuffer: (storageKey) => {
+          delete frameBuffersRef.current[storageKey];
+        },
+        applyLayerImageToFrame: async (storageKey, layerId, dataUrl) => {
+          const img = await loadImage(dataUrl);
+          if (loadedStorageKeyRef.current === storageKey) {
+            const c = ensureLayerCanvas(layerId);
+            const ctx = c.getContext('2d')!;
+            ctx.clearRect(0, 0, canvasWidth, canvasHeight);
+            ctx.drawImage(img, 0, 0, canvasWidth, canvasHeight);
+            requestRedraw();
+          } else {
+            if (!frameBuffersRef.current[storageKey]) {
+              frameBuffersRef.current[storageKey] = {};
+            }
+            const c = frameBuffersRef.current[storageKey][layerId] || document.createElement('canvas');
+            c.width = canvasWidth;
+            c.height = canvasHeight;
+            const ctx = c.getContext('2d')!;
+            ctx.clearRect(0, 0, canvasWidth, canvasHeight);
+            ctx.drawImage(img, 0, 0, canvasWidth, canvasHeight);
+            frameBuffersRef.current[storageKey][layerId] = c;
+          }
+        },
       }),
       [
         activeLayerId,
@@ -1212,35 +1480,52 @@ export const StudioCanvas = React.forwardRef<StudioCanvasHandle, StudioCanvasPro
       ]
     );
 
-    const getCanvasCoords = (e: React.PointerEvent<HTMLCanvasElement>) => {
-      // Invert transform matrix around the canvas container center so drawing is pixel-accurate at any zoom, pan, flip, or rotation angle
-      const el = e.currentTarget;
+    const clientToCanvasPoint = (clientX: number, clientY: number) => {
+      const el = displayRef.current;
+      if (!el) return { x: 0, y: 0 };
       const w = el.offsetWidth || 1;
       const h = el.offsetHeight || 1;
       const parentRect = el.parentElement?.parentElement?.getBoundingClientRect();
       if (!parentRect) {
         const rect = el.getBoundingClientRect();
         return {
-          x: ((e.clientX - rect.left) / rect.width) * canvasWidth,
-          y: ((e.clientY - rect.top) / rect.height) * canvasHeight,
+          x: ((clientX - rect.left) / rect.width) * canvasWidth,
+          y: ((clientY - rect.top) / rect.height) * canvasHeight,
         };
       }
       const centerX = parentRect.left + parentRect.width / 2 + offset.x;
       const centerY = parentRect.top + parentRect.height / 2 + offset.y;
-      let dx = e.clientX - centerX;
-      let dy = e.clientY - centerY;
-      // Undo rotation
+      const dx = clientX - centerX;
+      const dy = clientY - centerY;
       const rad = (-rotateDeg * Math.PI) / 180;
       const cos = Math.cos(rad);
       const sin = Math.sin(rad);
       const rx = dx * cos - dy * sin;
       const ry = dx * sin + dy * cos;
-      // Undo zoom and optional horizontal flip
-      const sx = (rx / zoom) * (flipViewX ? -1 : 1);
-      const sy = ry / zoom;
+      let sx = (rx / zoom) * (flipViewX ? -1 : 1);
+      let sy = ry / zoom;
+
+      if (cameraViewMode && cameraPose) {
+        const cz = Math.max(0.2, cameraPose.zoom);
+        const ux = sx / cz;
+        const uy = sy / cz;
+        const cRad = (cameraPose.angleDeg * Math.PI) / 180;
+        const cCos = Math.cos(cRad);
+        const cSin = Math.sin(cRad);
+        const crx = ux * cCos - uy * cSin;
+        const cry = ux * cSin + uy * cCos;
+        sx = crx + cameraPose.panX * w;
+        sy = cry + cameraPose.panY * h;
+      }
+
       const nx = sx / w + 0.5;
       const ny = sy / h + 0.5;
       return { x: nx * canvasWidth, y: ny * canvasHeight };
+    };
+
+    const getCanvasCoords = (e: React.PointerEvent<HTMLCanvasElement>) => {
+      // Invert transform matrix around the canvas container center so drawing is pixel-accurate at any zoom, pan, flip, camera rig, or rotation angle
+      return clientToCanvasPoint(e.clientX, e.clientY);
     };
 
     const snapPointToRuler = (pt: { x: number; y: number }): { x: number; y: number } => {
@@ -1433,9 +1718,103 @@ export const StudioCanvas = React.forwardRef<StudioCanvasHandle, StudioCanvasPro
       pressure: number
     ) => {
       const estLen = Math.hypot(cp.x - p0.x, cp.y - p0.y) + Math.hypot(p1.x - cp.x, p1.y - cp.y);
+      const isCrispVectorInk =
+        (brush.kind === 'pen' || brush.kind === 'marker' || brush.kind === 'eraser') &&
+        brush.hardness >= 0.8 &&
+        !stabilizerSettings.forceFade &&
+        !brush.taper &&
+        brush.opacity >= 0.96;
+
+      if (isCrispVectorInk) {
+        const activeLayer = layers.find((l) => l.id === activeLayerId);
+        const useAlphaLock = Boolean(activeLayer?.alphaLock);
+        const lineW = Math.max(0.8, brush.size * pressure);
+        const cx = canvasWidth / 2;
+        const cy = canvasHeight / 2;
+        const sym =
+          brush.mirrorX && rulerSettings.symmetry === 'off' ? 'mirrorX' : rulerSettings.symmetry;
+
+        const strokePath = (
+          ax: { x: number; y: number },
+          ac: { x: number; y: number },
+          bx: { x: number; y: number }
+        ) => {
+          ctx.beginPath();
+          ctx.moveTo(ax.x, ax.y);
+          ctx.quadraticCurveTo(ac.x, ac.y, bx.x, bx.y);
+          ctx.stroke();
+        };
+
+        ctx.save();
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        ctx.lineWidth = lineW;
+        if (brush.kind === 'eraser') {
+          ctx.globalCompositeOperation = 'destination-out';
+          ctx.strokeStyle = '#000000';
+        } else {
+          ctx.globalCompositeOperation = useAlphaLock ? 'source-atop' : 'source-over';
+          ctx.strokeStyle = brush.color;
+        }
+        ctx.globalAlpha = brush.opacity;
+
+        const sel = selectionRef.current;
+        if (sel && sel.points.length >= 3 && !sel.inverted) {
+          ctx.beginPath();
+          ctx.moveTo(sel.points[0].x, sel.points[0].y);
+          for (let i = 1; i < sel.points.length; i++) {
+            ctx.lineTo(sel.points[i].x, sel.points[i].y);
+          }
+          ctx.closePath();
+          ctx.clip();
+        }
+
+        strokePath(p0, cp, p1);
+        if (sym === 'mirrorX') {
+          strokePath(
+            { x: canvasWidth - p0.x, y: p0.y },
+            { x: canvasWidth - cp.x, y: cp.y },
+            { x: canvasWidth - p1.x, y: p1.y }
+          );
+        } else if (sym === 'mirrorY') {
+          strokePath(
+            { x: p0.x, y: canvasHeight - p0.y },
+            { x: cp.x, y: canvasHeight - cp.y },
+            { x: p1.x, y: canvasHeight - p1.y }
+          );
+        } else if (sym === 'radial4' || sym === 'radial8' || sym === 'kaleidoscope') {
+          const count = sym === 'radial4' ? 4 : 8;
+          const rotPt = (pt: { x: number; y: number }, a: number) => {
+            const dx = pt.x - cx;
+            const dy = pt.y - cy;
+            return { x: cx + dx * Math.cos(a) - dy * Math.sin(a), y: cy + dx * Math.sin(a) + dy * Math.cos(a) };
+          };
+          for (let i = 1; i < count; i++) {
+            const a = (i / count) * Math.PI * 2;
+            const rp0 = rotPt(p0, a);
+            const rcp = rotPt(cp, a);
+            const rp1 = rotPt(p1, a);
+            strokePath(rp0, rcp, rp1);
+            if (sym === 'kaleidoscope') {
+              strokePath(
+                { x: canvasWidth - rp0.x, y: rp0.y },
+                { x: canvasWidth - rcp.x, y: rcp.y },
+                { x: canvasWidth - rp1.x, y: rp1.y }
+              );
+            }
+          }
+        }
+        ctx.restore();
+        strokeDistanceRef.current += estLen;
+        return;
+      }
+
+      // Dense sub-pixel stamp spacing for silky smooth tapered/textured strokes
       const spacing = Math.max(
-        0.75,
-        brush.size * (brush.kind === 'special' ? 1.05 : brush.kind === 'airbrush' ? 0.14 : 0.08)
+        0.45,
+        brush.size * (brush.kind === 'special' ? 1.05 : brush.kind === 'airbrush' ? 0.12 : 0.055)
       );
       const steps = Math.max(1, Math.ceil(estLen / spacing));
 
@@ -1582,15 +1961,16 @@ export const StudioCanvas = React.forwardRef<StudioCanvasHandle, StudioCanvasPro
       lastSmoothRef.current = snapped;
       lastDrawRef.current = snapped;
       bezierMidRef.current = snapped;
-      strokePointsRef.current = [{ x: snapped.x, y: snapped.y, p: e.pressure > 0 ? e.pressure : 0.85 }];
+      const initP = e.pressure > 0 ? e.pressure : 0.92;
+      lastPressureRef.current = initP;
+      strokePointsRef.current = [{ x: snapped.x, y: snapped.y, p: initP }];
       lastSmudgeColorRef.current = null;
-      const pressure = e.pressure > 0 ? e.pressure : 0.85;
       stampBrushWithSymmetry(
         ctx,
         snapped.x,
         snapped.y,
         brush.size,
-        stabilizerSettings.forceFade || brush.taper ? pressure * 0.25 : pressure
+        stabilizerSettings.forceFade || brush.taper ? initP * 0.25 : initP
       );
       requestRedraw();
     };
@@ -1647,26 +2027,44 @@ export const StudioCanvas = React.forwardRef<StudioCanvasHandle, StudioCanvasPro
         return;
       }
 
-      const snapped = snapPointToRuler(rawPt);
-      const prevSmooth = lastSmoothRef.current ?? snapped;
+      const nativeEv = e.nativeEvent as PointerEvent;
+      const coalesced =
+        typeof nativeEv.getCoalescedEvents === 'function' ? nativeEv.getCoalescedEvents() : [];
+      const samples = coalesced.length > 0 ? coalesced : [nativeEv];
+
+      const mapClient = (cx: number, cy: number) => clientToCanvasPoint(cx, cy);
+
       const stabVal = Math.max(brush.stabilizer, stabilizerSettings.constant);
-      // Silky adaptive stabilizer: smooth curve lag without sluggishness
-      const alpha = Math.max(0.08, 1 - stabVal * 0.085);
-      const smoothPt = {
-        x: prevSmooth.x + (snapped.x - prevSmooth.x) * alpha,
-        y: prevSmooth.y + (snapped.y - prevSmooth.y) * alpha,
-      };
-      const pressure = e.pressure > 0 ? e.pressure : 0.85;
-      const midPt = {
-        x: (prevSmooth.x + smoothPt.x) * 0.5,
-        y: (prevSmooth.y + smoothPt.y) * 0.5,
-      };
-      const prevMid = bezierMidRef.current ?? prevSmooth;
-      drawQuadraticCurve(ctx, prevMid, prevSmooth, midPt, pressure);
-      strokePointsRef.current.push({ x: smoothPt.x, y: smoothPt.y, p: pressure });
-      bezierMidRef.current = midPt;
-      lastSmoothRef.current = smoothPt;
-      lastDrawRef.current = smoothPt;
+      // Silky adaptive stabilizer with high-frequency coalesced sampling
+      const alpha = Math.max(0.1, 1 - stabVal * 0.08);
+
+      for (const sampleEv of samples) {
+        const ptSample = mapClient(sampleEv.clientX, sampleEv.clientY);
+        const snapped = snapPointToRuler(ptSample);
+        const prevSmooth = lastSmoothRef.current ?? snapped;
+        // Skip microscopic jitter less than 0.35px so curves stay super clean
+        if (Math.hypot(snapped.x - prevSmooth.x, snapped.y - prevSmooth.y) < 0.35) {
+          continue;
+        }
+        const smoothPt = {
+          x: prevSmooth.x + (snapped.x - prevSmooth.x) * alpha,
+          y: prevSmooth.y + (snapped.y - prevSmooth.y) * alpha,
+        };
+        const rawP = sampleEv.pressure > 0 ? sampleEv.pressure : 0.92;
+        const smoothP = lastPressureRef.current + (rawP - lastPressureRef.current) * 0.38;
+        lastPressureRef.current = smoothP;
+
+        const midPt = {
+          x: (prevSmooth.x + smoothPt.x) * 0.5,
+          y: (prevSmooth.y + smoothPt.y) * 0.5,
+        };
+        const prevMid = bezierMidRef.current ?? prevSmooth;
+        drawQuadraticCurve(ctx, prevMid, prevSmooth, midPt, smoothP);
+        strokePointsRef.current.push({ x: smoothPt.x, y: smoothPt.y, p: smoothP });
+        bezierMidRef.current = midPt;
+        lastSmoothRef.current = smoothPt;
+        lastDrawRef.current = smoothPt;
+      }
       requestRedraw();
     };
 
@@ -1755,10 +2153,12 @@ export const StudioCanvas = React.forwardRef<StudioCanvasHandle, StudioCanvasPro
     };
 
     const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
-      if (!e.ctrlKey && !e.metaKey) return;
       e.preventDefault();
-      const delta = e.deltaY < 0 ? 0.12 : -0.12;
-      setZoom((z) => Math.max(0.4, Math.min(4, Number((z + delta).toFixed(2)))));
+      const factor = Math.pow(e.ctrlKey || e.metaKey ? 1.008 : 1.0022, -e.deltaY);
+      setZoom((z) => {
+        const next = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, z * factor));
+        return Number(next.toFixed(3));
+      });
     };
 
     // Two-finger touch pinch-zoom, pan & free rotation
@@ -1793,13 +2193,16 @@ export const StudioCanvas = React.forwardRef<StudioCanvasHandle, StudioCanvasPro
         const midX = (t1.clientX + t2.clientX) * 0.5;
         const midY = (t1.clientY + t2.clientY) * 0.5;
 
-        const nextZoom = Math.max(0.4, Math.min(4, pinchRef.current.startZoom * (dist / pinchRef.current.startDist)));
+        const nextZoom = Math.max(
+          MIN_ZOOM,
+          Math.min(MAX_ZOOM, pinchRef.current.startZoom * (dist / pinchRef.current.startDist))
+        );
         const deltaDeg = angle - pinchRef.current.startAngle;
         let nextRot = pinchRef.current.startRotate + deltaDeg;
         // Soft snap to 0° when very close
         if (Math.abs(nextRot) < 3) nextRot = 0;
 
-        setZoom(Number(nextZoom.toFixed(2)));
+        setZoom(Number(nextZoom.toFixed(3)));
         setRotateDeg(Math.round(nextRot));
         setOffset({
           x: pinchRef.current.startOx + (midX - pinchRef.current.startMidX),
@@ -1834,7 +2237,9 @@ export const StudioCanvas = React.forwardRef<StudioCanvasHandle, StudioCanvasPro
         className="relative flex-1 w-full h-full overflow-hidden flex items-center justify-center bg-[#B8B8B8] select-none touch-none"
       >
         <div
-          className="relative shadow-[0_8px_28px_rgba(0,0,0,0.22)]"
+          className={`relative shadow-[0_8px_28px_rgba(0,0,0,0.22)] ${
+            cameraViewMode ? 'overflow-hidden bg-[#18181B] ring-2 ring-sky-400/80' : ''
+          }`}
           style={{
             transform: `translate3d(${offset.x}px, ${offset.y}px, 0) rotate(${rotateDeg}deg) scale(${zoom}) scaleX(${flipViewX ? -1 : 1})`,
             transformOrigin: 'center center',
@@ -1863,7 +2268,13 @@ export const StudioCanvas = React.forwardRef<StudioCanvasHandle, StudioCanvasPro
             style={{
               backgroundColor:
                 showPaperBg && paperColor !== 'transparent' ? paperColor : undefined,
-              imageRendering: viewSettings.displayMode === 'pixelated' ? 'pixelated' : 'auto',
+              imageRendering:
+                viewSettings.displayMode === 'pixelated' || zoom >= 5 ? 'pixelated' : 'auto',
+              transform:
+                cameraViewMode && cameraPose
+                  ? `scale(${cameraPose.zoom}) rotate(${-cameraPose.angleDeg}deg) translate(${-cameraPose.panX * 100}%, ${-cameraPose.panY * 100}%)`
+                  : undefined,
+              transformOrigin: 'center center',
             }}
             className={`w-full h-full block touch-none ${bgClass} ${
               brush.kind === 'text' || brush.kind === 'transform'
@@ -1881,69 +2292,16 @@ export const StudioCanvas = React.forwardRef<StudioCanvasHandle, StudioCanvasPro
             brush.kind !== 'lasso' &&
             brush.kind !== 'wand' && (
               <div
-                className="pointer-events-none absolute rounded-full border border-white/80 mix-blend-difference"
+                className="pointer-events-none absolute rounded-full border border-black/55 bg-white/35 shadow-[0_0_0_1px_rgba(255,255,255,0.75)]"
                 style={{
                   left: `${(cursorPos.x / canvasWidth) * 100}%`,
                   top: `${(cursorPos.y / canvasHeight) * 100}%`,
-                  width: `${Math.max(8, (brush.size / canvasWidth) * 100)}%`,
-                  aspectRatio: '1 / 1',
+                  width: `${Math.max(5, Math.min(10, Math.round(brush.size * 0.22 + 4)))}px`,
+                  height: `${Math.max(5, Math.min(10, Math.round(brush.size * 0.22 + 4)))}px`,
                   transform: 'translate(-50%, -50%)',
                 }}
               />
             )}
-        </div>
-
-        {/* Floating Dark Zoom & Rotate Pill (matching video 00:01–00:04, 01:17–01:27) */}
-        <div className="absolute top-3 left-1/2 -translate-x-1/2 flex items-center gap-0.5 bg-black/55 backdrop-blur-md text-white rounded-full px-1.5 py-0.5 text-[11px] font-mono tabular-nums shadow">
-          <button
-            type="button"
-            onClick={() => setRotateDeg((d) => d - 15)}
-            aria-label="Rotate left"
-            title="Rotate -15°"
-            className="w-6 h-6 flex items-center justify-center hover:bg-white/15 rounded-full"
-          >
-            <RotateCcw className="w-3 h-3" />
-          </button>
-          <button
-            type="button"
-            onClick={() => setZoom((z) => Math.max(0.4, Number((z - 0.15).toFixed(2))))}
-            aria-label="Zoom out"
-            title="Zoom out"
-            className="w-6 h-6 flex items-center justify-center hover:bg-white/15 rounded-full"
-          >
-            <Minus className="w-3 h-3" />
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setZoom(1);
-              setRotateDeg(0);
-              setOffset({ x: 0, y: 0 });
-            }}
-            aria-label="Reset view"
-            title="Reset view"
-            className="px-1.5 min-w-[48px] text-center hover:bg-white/15 rounded-full leading-6"
-          >
-            {(zoom * 100).toFixed(1)}%
-          </button>
-          <button
-            type="button"
-            onClick={() => setZoom((z) => Math.min(4, Number((z + 0.15).toFixed(2))))}
-            aria-label="Zoom in"
-            title="Zoom in"
-            className="w-6 h-6 flex items-center justify-center hover:bg-white/15 rounded-full"
-          >
-            <Plus className="w-3 h-3" />
-          </button>
-          <button
-            type="button"
-            onClick={() => setRotateDeg((d) => d + 15)}
-            aria-label="Rotate right"
-            title="Rotate +15°"
-            className="w-6 h-6 flex items-center justify-center hover:bg-white/15 rounded-full"
-          >
-            <RotateCw className="w-3 h-3" />
-          </button>
         </div>
       </div>
     );

@@ -144,60 +144,145 @@ export function AdminPanel({
     custom: { busy: false },
   });
 
-  // Always keep direct mode active and hydrate directly without any password!
+  const hasHydratedRef = React.useRef(false);
+  const autoSaveTimerRef = React.useRef<number | null>(null);
+  const [autoSavedAt, setAutoSavedAt] = useState<string | null>(null);
+
+  // Sync persisted config (including async IndexedDB hydration) without clobbering active typing
   useEffect(() => {
-    const cfg = directConfig || loadOpenDirectConfig();
-    if (!directConfig) {
-      onDirectUnlocked(cfg, 'open-byok');
-    }
-    setDraftActiveProvider(cfg.activeProvider);
+    if (!directConfig) return;
+    setDraftActiveProvider(directConfig.activeProvider);
     setDraftModels({
-      gemini: cfg.providers.gemini.model,
-      claude: cfg.providers.claude.model,
-      openai: cfg.providers.openai.model,
-      custom: cfg.providers.custom.model,
+      gemini: directConfig.providers.gemini.model,
+      claude: directConfig.providers.claude.model,
+      openai: directConfig.providers.openai.model,
+      custom: directConfig.providers.custom.model,
     });
-    setDraftCustomBaseUrl(cfg.providers.custom.baseUrl || '');
-    setDraftPresets(cfg.presets || []);
-    if (routingMode !== 'direct') {
-      onChangeRoutingMode('direct');
+    setDraftCustomBaseUrl(directConfig.providers.custom.baseUrl || '');
+    setDraftPresets(directConfig.presets || []);
+    if (!hasHydratedRef.current) {
+      hasHydratedRef.current = true;
+      if (directConfig.lastConnected) {
+        setTestState((prev) => {
+          const next = { ...prev };
+          for (const pm of PROVIDER_META) {
+            const lc = directConfig.lastConnected?.[pm.id];
+            if (lc && directConfig.providers[pm.id]?.apiKey?.trim()) {
+              next[pm.id] = {
+                busy: false,
+                ok: true,
+                text: `Connected (${lc.model})${lc.latencyMs ? ` · ${lc.latencyMs}ms` : ''}`,
+              };
+            }
+          }
+          return next;
+        });
+      }
     }
-  }, []);
+  }, [
+    directConfig?.activeProvider,
+    directConfig?.providers.gemini.apiKey,
+    directConfig?.providers.claude.apiKey,
+    directConfig?.providers.openai.apiKey,
+    directConfig?.providers.custom.apiKey,
+    directConfig?.providers.custom.baseUrl,
+  ]);
 
   const currentCfg = directConfig || loadOpenDirectConfig();
 
-  const buildNextConfig = (clearProvider?: OnlineProvider): DirectVaultConfig => {
+  const buildNextConfig = (
+    overrides?: {
+      clearProvider?: OnlineProvider;
+      activeProvider?: OnlineProvider;
+      keys?: Record<OnlineProvider, string>;
+      models?: Record<OnlineProvider, string>;
+      customBaseUrl?: string;
+      presets?: CustomModelPreset[];
+      connected?: { id: OnlineProvider; model: string; latencyMs?: number };
+    }
+  ): DirectVaultConfig => {
     const base = directConfig || loadOpenDirectConfig();
+    const keys = overrides?.keys || draftKeys;
+    const models = overrides?.models || draftModels;
+    const customBase = overrides?.customBaseUrl ?? draftCustomBaseUrl;
     const nextProviders = { ...base.providers };
+    const nextLastConnected = { ...(base.lastConnected || {}) };
+
     for (const pm of PROVIDER_META) {
       const id = pm.id;
-      const typed = draftKeys[id].trim();
+      const typed = (keys[id] || '').trim();
+      const nextKey = overrides?.clearProvider === id ? '' : typed || base.providers[id].apiKey;
       nextProviders[id] = {
-        apiKey: clearProvider === id ? '' : typed || base.providers[id].apiKey,
-        model: draftModels[id].trim() || base.providers[id].model,
-        baseUrl: id === 'custom' ? draftCustomBaseUrl.trim() : base.providers[id].baseUrl,
+        apiKey: nextKey,
+        model: (models[id] || '').trim() || base.providers[id].model,
+        baseUrl: id === 'custom' ? customBase.trim() : base.providers[id].baseUrl,
+      };
+      if (overrides?.clearProvider === id || !nextKey.trim()) {
+        delete nextLastConnected[id];
+      }
+    }
+
+    if (overrides?.connected) {
+      nextLastConnected[overrides.connected.id] = {
+        model: overrides.connected.model,
+        at: new Date().toISOString(),
+        latencyMs: overrides.connected.latencyMs,
       };
     }
+
     return {
-      activeProvider: draftActiveProvider,
+      activeProvider: overrides?.activeProvider || draftActiveProvider,
       providers: nextProviders,
-      presets: draftPresets,
+      presets: overrides?.presets || draftPresets,
+      lastConnected: nextLastConnected,
     };
   };
+
+  const persistNow = (
+    overrides?: Parameters<typeof buildNextConfig>[0],
+    clearTypedKeys = false
+  ) => {
+    const nextCfg = buildNextConfig(overrides);
+    saveOpenDirectConfig(nextCfg);
+    onDirectUnlocked(nextCfg, 'open-byok');
+    if (overrides?.activeProvider) {
+      onSelectActiveProvider(overrides.activeProvider);
+    }
+    if (clearTypedKeys) {
+      setDraftKeys({ gemini: '', claude: '', openai: '', custom: '' });
+    }
+    setAutoSavedAt(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
+    return nextCfg;
+  };
+
+  const scheduleAutoSave = (overrides?: Parameters<typeof buildNextConfig>[0]) => {
+    if (autoSaveTimerRef.current) {
+      window.clearTimeout(autoSaveTimerRef.current);
+    }
+    autoSaveTimerRef.current = window.setTimeout(() => {
+      persistNow(overrides, false);
+    }, 220);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (autoSaveTimerRef.current) window.clearTimeout(autoSaveTimerRef.current);
+    };
+  }, []);
 
   const handleSave = () => {
     setSaving(true);
     setSaveMsg(null);
     try {
-      const nextCfg = buildNextConfig();
-      saveOpenDirectConfig(nextCfg);
-      onDirectUnlocked(nextCfg, 'open-byok');
+      if (autoSaveTimerRef.current) window.clearTimeout(autoSaveTimerRef.current);
+      persistNow({ activeProvider: draftActiveProvider }, true);
       onSelectActiveProvider(draftActiveProvider);
-      onChangeRoutingMode('direct');
-      setDraftKeys({ gemini: '', claude: '', openai: '', custom: '' });
+      if (routingMode === 'direct' && draftActiveProvider === 'gemini') {
+        onChangeRoutingMode('auto');
+      }
       setSaveMsg({
         type: 'ok',
-        text: 'আপনার API কী ও মডেল সরাসরি এই ডিভাইসে সেভ হয়েছে — কোনো সার্ভার ছাড়াই কাজ করবে!',
+        text: 'আপনার API সেটিংস ফোনে সেভ হয়েছে (localStorage + IndexedDB)। Gemini কল সার্ভার থেকে চলবে যাতে সবার জন্য কাজ করে!',
       });
     } catch {
       setSaveMsg({ type: 'err', text: 'সেভ করা যায়নি।' });
@@ -207,14 +292,15 @@ export function AdminPanel({
   };
 
   const handleClearKey = (providerId: OnlineProvider) => {
-    const nextCfg = buildNextConfig(providerId);
-    saveOpenDirectConfig(nextCfg);
-    onDirectUnlocked(nextCfg, 'open-byok');
+    if (autoSaveTimerRef.current) window.clearTimeout(autoSaveTimerRef.current);
+    persistNow({ clearProvider: providerId }, false);
     setDraftKeys((prev) => ({ ...prev, [providerId]: '' }));
+    setTestState((prev) => ({ ...prev, [providerId]: { busy: false } }));
     setSaveMsg({ type: 'ok', text: `${providerId.toUpperCase()} কী মুছে ফেলা হয়েছে।` });
   };
 
   const handleResetAll = () => {
+    if (autoSaveTimerRef.current) window.clearTimeout(autoSaveTimerRef.current);
     clearOpenDirectConfig();
     const fresh = loadOpenDirectConfig();
     onDirectUnlocked(fresh, 'open-byok');
@@ -228,17 +314,49 @@ export function AdminPanel({
     });
     setDraftCustomBaseUrl('');
     setDraftPresets(fresh.presets);
+    setTestState({
+      gemini: { busy: false },
+      claude: { busy: false },
+      openai: { busy: false },
+      custom: { busy: false },
+    });
+    setAutoSavedAt(null);
     setSaveMsg({ type: 'ok', text: 'এই ডিভাইসের সব API কী রিসেট করা হয়েছে।' });
   };
 
   const handleTestProvider = async (providerId: OnlineProvider) => {
     setTestState((prev) => ({ ...prev, [providerId]: { busy: true } }));
     try {
-      const nextCfg = buildNextConfig();
-      saveOpenDirectConfig(nextCfg);
-      onDirectUnlocked(nextCfg, 'open-byok');
+      if (autoSaveTimerRef.current) window.clearTimeout(autoSaveTimerRef.current);
+      const nextCfg = persistNow({ activeProvider: draftActiveProvider }, false);
       setDraftKeys((prev) => ({ ...prev, [providerId]: '' }));
+      if (providerId === 'gemini') {
+        const res = await testDirectProvider(nextCfg, 'gemini', draftModels.gemini);
+        setDraftActiveProvider('gemini');
+        onSelectActiveProvider('gemini');
+        setTestState((prev) => ({
+          ...prev,
+          gemini: {
+            busy: false,
+            ok: true,
+            text: `Server Connected (${res.model}) · ${res.latencyMs}ms`,
+          },
+        }));
+        setSaveMsg({
+          type: 'ok',
+          text: `GEMINI সার্ভারের মাধ্যমে কানেক্টেড (${res.model})! সবার জন্য কাজ করবে।`,
+        });
+        return;
+      }
       const res = await testDirectProvider(nextCfg, providerId, draftModels[providerId]);
+      persistNow(
+        {
+          activeProvider: providerId,
+          connected: { id: providerId, model: res.model, latencyMs: res.latencyMs },
+        },
+        false
+      );
+      setDraftActiveProvider(providerId);
       setTestState((prev) => ({
         ...prev,
         [providerId]: {
@@ -247,6 +365,10 @@ export function AdminPanel({
           text: `Connected (${res.model}) · ${res.latencyMs}ms`,
         },
       }));
+      setSaveMsg({
+        type: 'ok',
+        text: `${providerId.toUpperCase()} কানেক্টেড! উপরে হলুদ ইন্ডিকেটর চালু হয়েছে এবং কী ফোনে সেভ আছে।`,
+      });
     } catch (err) {
       setTestState((prev) => ({
         ...prev,
@@ -263,15 +385,17 @@ export function AdminPanel({
     const model = newPresetModel.trim();
     if (!model) return;
     const label = newPresetLabel.trim() || model;
-    setDraftPresets((prev) => [
-      ...prev,
+    const nextPresets = [
+      ...draftPresets,
       {
         id: `preset-${Date.now()}`,
         label,
         provider: newPresetProvider,
         model,
       },
-    ]);
+    ];
+    setDraftPresets(nextPresets);
+    persistNow({ presets: nextPresets }, false);
     setNewPresetLabel('');
     setNewPresetModel('');
   };
@@ -283,8 +407,12 @@ export function AdminPanel({
       id === 'custom'
         ? Boolean(hasKey && entry?.baseUrl?.trim() && entry?.model?.trim())
         : hasKey;
+    const connected = Boolean(
+      configured && (testState[id]?.ok || currentCfg.lastConnected?.[id])
+    );
     return {
       configured,
+      connected,
       maskedKey: hasKey ? maskLocalKey(entry.apiKey) : '',
       model: entry?.model || DEFAULT_DIRECT_CONFIG.providers[id].model,
     };
@@ -337,8 +465,15 @@ export function AdminPanel({
             </div>
           </div>
 
-          <div className="px-3 py-2 rounded-xl bg-emerald-500/10 border border-emerald-400/25 text-[11px] text-emerald-100">
-            কোনো পাসওয়ার্ড নেই এবং কোনো শেয়ার্ড সার্ভার API কী নেই। আপনি বা যে কেউ অ্যাপটি ব্যবহার করবেন, তিনি নিজের API কী বসিয়ে নিলেই সরাসরি এই ফোন/ব্রাউজার থেকেই চলবে।
+          <div className="px-3 py-2 rounded-xl bg-emerald-500/10 border border-emerald-400/25 text-[11px] text-emerald-100 flex flex-wrap items-center justify-between gap-2">
+            <span>
+              কোনো পাসওয়ার্ড নেই এবং কোনো শেয়ার্ড সার্ভার API কী নেই। কী লিখলেই অটো-সেভ হয়ে আপনার ফোনে (<span className="font-mono">localStorage + IndexedDB</span>) জমা থাকবে।
+            </span>
+            {autoSavedAt && (
+              <span className="px-2 py-0.5 rounded-full bg-amber-400 text-[#141519] font-mono text-[10px] font-bold shrink-0">
+                Auto-saved {autoSavedAt}
+              </span>
+            )}
           </div>
         </div>
 
@@ -373,18 +508,27 @@ export function AdminPanel({
                 <button
                   key={pm.id}
                   type="button"
-                  onClick={() => setDraftActiveProvider(pm.id)}
+                  onClick={() => {
+                    setDraftActiveProvider(pm.id);
+                    persistNow({ activeProvider: pm.id }, false);
+                  }}
                   className={`p-2.5 rounded-xl border text-left transition-all ${
                     isSelected
-                      ? 'bg-[#2B7FF7]/20 border-[#2B7FF7] ring-1 ring-[#2B7FF7]/50'
+                      ? st.configured
+                        ? 'bg-amber-400/20 border-amber-400 ring-1 ring-amber-400/60'
+                        : 'bg-[#2B7FF7]/20 border-[#2B7FF7] ring-1 ring-[#2B7FF7]/50'
                       : 'bg-black/25 border-white/10 hover:border-white/25'
                   }`}
                 >
                   <div className="flex items-center justify-between gap-1">
                     <span className="text-xs font-bold truncate">{pm.title.split(' ')[0]}</span>
                     <span
-                      className={`w-2 h-2 rounded-full shrink-0 ${
-                        st.configured ? 'bg-emerald-400' : 'bg-white/25'
+                      className={`w-2.5 h-2.5 rounded-full shrink-0 ${
+                        st.connected
+                          ? 'bg-amber-400 ring-2 ring-amber-400/30'
+                          : st.configured
+                            ? 'bg-emerald-400'
+                            : 'bg-white/25'
                       }`}
                     />
                   </div>
@@ -405,7 +549,9 @@ export function AdminPanel({
             return (
               <div
                 key={pm.id}
-                className="rounded-2xl bg-[#1C1E24] border border-white/10 p-4 space-y-3 flex flex-col"
+                className={`rounded-2xl bg-[#1C1E24] border p-4 space-y-3 flex flex-col ${
+                  st.connected ? 'border-amber-400/50' : 'border-white/10'
+                }`}
               >
                 <div className="flex items-start justify-between gap-2">
                   <div>
@@ -413,13 +559,15 @@ export function AdminPanel({
                     <p className="text-[11px] text-white/55 leading-snug mt-0.5">{pm.subtitle}</p>
                   </div>
                   <span
-                    className={`shrink-0 px-2 py-0.5 rounded-full text-[10px] font-mono border ${
-                      st.configured
-                        ? 'bg-emerald-500/15 border-emerald-400/35 text-emerald-200'
-                        : 'bg-amber-500/15 border-amber-400/30 text-amber-200'
+                    className={`shrink-0 px-2 py-0.5 rounded-full text-[10px] font-mono border font-semibold ${
+                      st.connected
+                        ? 'bg-amber-400 border-amber-300 text-[#141519]'
+                        : st.configured
+                          ? 'bg-emerald-500/15 border-emerald-400/35 text-emerald-200'
+                          : 'bg-white/5 border-white/15 text-white/60'
                     }`}
                   >
-                    {st.configured ? 'Saved' : 'Not set'}
+                    {st.connected ? 'Connected' : st.configured ? 'Saved' : 'Not set'}
                   </span>
                 </div>
 
@@ -431,7 +579,12 @@ export function AdminPanel({
                     <input
                       type="url"
                       value={draftCustomBaseUrl}
-                      onChange={(e) => setDraftCustomBaseUrl(e.target.value)}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setDraftCustomBaseUrl(val);
+                        scheduleAutoSave({ customBaseUrl: val });
+                      }}
+                      onBlur={() => persistNow({ customBaseUrl: draftCustomBaseUrl }, false)}
                       placeholder="https://openrouter.ai/api/v1"
                       className="w-full px-3 py-2 rounded-xl bg-black/35 border border-white/10 text-xs font-mono text-white placeholder:text-white/30 focus:outline-none focus:ring-1 focus:ring-[#2B7FF7]"
                     />
@@ -440,7 +593,10 @@ export function AdminPanel({
                         <button
                           key={bp.label}
                           type="button"
-                          onClick={() => setDraftCustomBaseUrl(bp.url)}
+                          onClick={() => {
+                            setDraftCustomBaseUrl(bp.url);
+                            persistNow({ customBaseUrl: bp.url }, false);
+                          }}
                           className="px-2 py-0.5 rounded-md bg-white/8 hover:bg-white/18 text-[10px] text-sky-200 border border-white/10"
                         >
                           {bp.label}
@@ -456,8 +612,8 @@ export function AdminPanel({
                       Your API Key
                     </label>
                     {st.maskedKey && (
-                      <span className="text-[10px] font-mono text-emerald-300/90">
-                        Current: {st.maskedKey}
+                      <span className="text-[10px] font-mono text-amber-300 font-semibold">
+                        Saved: {st.maskedKey}
                       </span>
                     )}
                   </div>
@@ -467,11 +623,21 @@ export function AdminPanel({
                         type={showKey[pm.id] ? 'text' : 'password'}
                         autoComplete="off"
                         value={draftKeys[pm.id]}
-                        onChange={(e) =>
-                          setDraftKeys((prev) => ({ ...prev, [pm.id]: e.target.value }))
-                        }
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          const nextKeys = { ...draftKeys, [pm.id]: val };
+                          setDraftKeys(nextKeys);
+                          if (val.trim()) {
+                            scheduleAutoSave({ keys: nextKeys });
+                          }
+                        }}
+                        onBlur={() => {
+                          if (draftKeys[pm.id].trim()) {
+                            persistNow({ keys: draftKeys }, false);
+                          }
+                        }}
                         placeholder={
-                          st.configured ? 'নতুন কী দিলে আপডেট হবে…' : pm.keyPlaceholder
+                          st.configured ? 'ফোনে সেভ আছে — নতুন কী দিলে আপডেট হবে…' : pm.keyPlaceholder
                         }
                         className="w-full pl-3 pr-9 py-2 rounded-xl bg-black/35 border border-white/10 text-xs font-mono text-white placeholder:text-white/30 focus:outline-none focus:ring-1 focus:ring-[#2B7FF7]"
                       />
@@ -510,9 +676,12 @@ export function AdminPanel({
                   <input
                     type="text"
                     value={draftModels[pm.id]}
-                    onChange={(e) =>
-                      setDraftModels((prev) => ({ ...prev, [pm.id]: e.target.value }))
-                    }
+                    onChange={(e) => {
+                      const nextModels = { ...draftModels, [pm.id]: e.target.value };
+                      setDraftModels(nextModels);
+                      scheduleAutoSave({ models: nextModels });
+                    }}
+                    onBlur={() => persistNow({ models: draftModels }, false)}
                     placeholder="যেকোনো মডেল আইডি লিখুন…"
                     className="w-full px-3 py-2 rounded-xl bg-black/35 border border-white/10 text-xs font-mono text-white placeholder:text-white/30 focus:outline-none focus:ring-1 focus:ring-[#2B7FF7]"
                   />
@@ -521,7 +690,11 @@ export function AdminPanel({
                       <button
                         key={m}
                         type="button"
-                        onClick={() => setDraftModels((prev) => ({ ...prev, [pm.id]: m }))}
+                        onClick={() => {
+                          const nextModels = { ...draftModels, [pm.id]: m };
+                          setDraftModels(nextModels);
+                          persistNow({ models: nextModels }, false);
+                        }}
                         className={`px-2 py-0.5 rounded-md text-[10px] font-mono border transition-colors ${
                           draftModels[pm.id] === m
                             ? 'bg-[#2B7FF7]/25 border-[#2B7FF7] text-sky-200'
@@ -539,19 +712,23 @@ export function AdminPanel({
                     type="button"
                     disabled={tState.busy}
                     onClick={() => void handleTestProvider(pm.id)}
-                    className="px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 disabled:opacity-50 text-[11px] font-semibold inline-flex items-center gap-1.5"
+                    className={`px-3 py-1.5 rounded-lg disabled:opacity-50 text-[11px] font-semibold inline-flex items-center gap-1.5 ${
+                      st.connected
+                        ? 'bg-amber-400 text-[#141519] hover:bg-amber-300'
+                        : 'bg-white/10 hover:bg-white/20 text-white'
+                    }`}
                   >
                     {tState.busy ? (
                       <Loader2 className="w-3.5 h-3.5 animate-spin" />
                     ) : (
-                      <Zap className="w-3.5 h-3.5 text-amber-300" />
+                      <Zap className={`w-3.5 h-3.5 ${st.connected ? 'text-[#141519]' : 'text-amber-300'}`} />
                     )}
-                    Test Connection
+                    {st.connected ? 'Re-test' : 'Test Connection'}
                   </button>
                   {tState.text && (
                     <span
                       className={`text-[10px] font-mono truncate max-w-[180px] ${
-                        tState.ok ? 'text-emerald-300' : 'text-rose-300'
+                        tState.ok ? 'text-amber-300' : 'text-rose-300'
                       }`}
                       title={tState.text}
                     >
@@ -620,11 +797,10 @@ export function AdminPanel({
                   <button
                     type="button"
                     onClick={() => {
+                      const nextModels = { ...draftModels, [preset.provider]: preset.model };
                       setDraftActiveProvider(preset.provider);
-                      setDraftModels((prev) => ({
-                        ...prev,
-                        [preset.provider]: preset.model,
-                      }));
+                      setDraftModels(nextModels);
+                      persistNow({ activeProvider: preset.provider, models: nextModels }, false);
                     }}
                     className="px-2 py-1 rounded-lg bg-[#2B7FF7]/25 hover:bg-[#2B7FF7]/40 text-[10px] text-sky-200 font-semibold"
                   >
@@ -632,9 +808,11 @@ export function AdminPanel({
                   </button>
                   <button
                     type="button"
-                    onClick={() =>
-                      setDraftPresets((prev) => prev.filter((p) => p.id !== preset.id))
-                    }
+                    onClick={() => {
+                      const nextPresets = draftPresets.filter((p) => p.id !== preset.id);
+                      setDraftPresets(nextPresets);
+                      persistNow({ presets: nextPresets }, false);
+                    }}
                     className="p-1 rounded-lg text-white/45 hover:text-rose-300"
                     aria-label={`Remove ${preset.label}`}
                   >

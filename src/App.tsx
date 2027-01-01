@@ -67,9 +67,11 @@ import {
   ApiRoutingMode,
   callDirectProvider,
   DirectVaultConfig,
+  hasAnyDirectApiKey,
   isDirectProviderReady,
   loadApiRoutingMode,
   loadOpenDirectConfig,
+  loadOpenDirectConfigAsync,
   safeParseJsonResponse,
   saveApiRoutingMode,
 } from './lib/directApiVault';
@@ -85,6 +87,7 @@ import {
   triggerUpdateNotification,
 } from './lib/appUpdater';
 import { AppPermissionsModal } from './components/AppPermissionsModal';
+import { UpdateAvailableModal } from './components/UpdateAvailableModal';
 import { subscribeToLiveAppUpdates } from './lib/firebaseUpdater';
 import { BuildHubPanel } from './components/BuildHubPanel';
 import { ExportModal } from './components/ExportModal';
@@ -94,6 +97,10 @@ import { ReferenceWindow } from './components/ReferenceWindow';
 import { ColorWheelSheet } from './components/ColorWheelSheet';
 import { BrushLibrarySheet } from './components/BrushLibrarySheet';
 import { LayerSheet } from './components/LayerSheet';
+import { AutoColorModal, AutoColorScope } from './components/AutoColorModal';
+import { AnatomyPoseModal } from './components/AnatomyPoseModal';
+import { propagateColorsOffline } from './lib/offlineAutoColor';
+import { computeOfflineFrameGuess, FrameGuessResult } from './lib/offlineFrameGuess';
 import { AssistantMessage, AssistantSheet } from './components/AssistantSheet';
 import {
   AlertCircle,
@@ -134,6 +141,7 @@ import {
   Palette,
   Pause,
   PenTool,
+  PersonStanding,
   Pipette,
   Play,
   Plus,
@@ -298,29 +306,19 @@ export default function App() {
     () => savedProjects[0] ?? DEFAULT_PROJECT
   );
 
-  const [layers, setLayers] = useState<LayerItem[]>([
-    {
-      id: 'layer-bg',
-      name: '1',
-      visible: true,
-      locked: false,
-      opacity: 1,
-      blendMode: 'source-over',
-      clipBelow: false,
-      alphaLock: false,
-    },
-    {
-      id: 'layer-ink',
-      name: '2',
-      visible: true,
-      locked: false,
-      opacity: 1,
-      blendMode: 'source-over',
-      clipBelow: false,
-      alphaLock: false,
-    },
-  ]);
-  const [activeLayerId, setActiveLayerId] = useState('layer-ink');
+  // Independent per-frame layer state: each frame owns its own completely separate layers
+  const [frameLayerMap, setFrameLayerMap] = useState<
+    Record<string, { layers: LayerItem[]; activeLayerId: string }>
+  >({});
+  const [showAutoColor, setShowAutoColor] = useState(false);
+  const [showAnatomy3d, setShowAnatomy3d] = useState(false);
+  const [refOverrideUrl, setRefOverrideUrl] = useState<string>('');
+  const [autoColorRunning, setAutoColorRunning] = useState(false);
+  const [autoColorProgress, setAutoColorProgress] = useState<{
+    done: number;
+    total: number;
+    frameIdx: number;
+  } | null>(null);
 
   const [brush, setBrush] = useState<BrushSettings>({
     kind: 'pen',
@@ -373,6 +371,8 @@ export default function App() {
   const [canUndo, setCanUndo] = useState(false);
   const [canRedo, setCanRedo] = useState(false);
   const [showOnionSkin, setShowOnionSkin] = useState(false);
+  const [smartGuessEnabled, setSmartGuessEnabled] = useState(true);
+  const [frameGuess, setFrameGuess] = useState<FrameGuessResult | null>(null);
   const [showMotionArc, setShowMotionArc] = useState(false);
   const [showPaperBg, setShowPaperBg] = useState(true);
 
@@ -426,9 +426,24 @@ export default function App() {
   const [latestRemoteUpdate, setLatestRemoteUpdate] = useState<RemoteUpdateManifest | null>(null);
   const [showPermissionsModal, setShowPermissionsModal] = useState<boolean>(() => {
     if (typeof window === 'undefined') return false;
-    return !loadPermissionPromptSeen() && getNotificationPermissionState() === 'default';
+    return !loadPermissionPromptSeen();
   });
   const notifiedVersionRef = useRef<string>('');
+  useEffect(() => {
+    let active = true;
+    loadOpenDirectConfigAsync()
+      .then((hydrated) => {
+        if (!active) return;
+        setDirectConfig(hydrated);
+        if (hasAnyDirectApiKey(hydrated)) {
+          setOnlineProvider(hydrated.activeProvider);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
   useEffect(() => {
     saveApiRoutingMode(routingMode);
   }, [routingMode]);
@@ -726,7 +741,7 @@ export default function App() {
 
       try {
         let computedPlan: InBetweenPlan;
-        if (engine === 'gemini' && navigator.onLine && routingMode !== 'direct') {
+        if (engine === 'gemini' && navigator.onLine) {
           try {
             const res = await fetch('/api/inbetween/generate', {
               method: 'POST',
@@ -920,6 +935,151 @@ export default function App() {
     duration: 1,
   };
 
+  const activeFrameStorageKey = `${currentProject.id}::${activeFrame.id}`;
+  const activeFrameStorageKeyRef = useRef(activeFrameStorageKey);
+  activeFrameStorageKeyRef.current = activeFrameStorageKey;
+
+  // Nearest drawn previous & next frames for 100% offline Smart Frame-Guess
+  const guessNeighbors = useMemo(() => {
+    if (timelineFrames.length < 3) return null;
+    if (clampedIdx <= 0 || clampedIdx >= timelineFrames.length - 1) return null;
+
+    let prevIdx = -1;
+    for (let i = clampedIdx - 1; i >= 0; i--) {
+      if (timelineFrames[i]?.dataUrl) {
+        prevIdx = i;
+        break;
+      }
+    }
+    let nextIdx = -1;
+    for (let i = clampedIdx + 1; i < timelineFrames.length; i++) {
+      if (timelineFrames[i]?.dataUrl) {
+        nextIdx = i;
+        break;
+      }
+    }
+    if (prevIdx < 0 || nextIdx <= prevIdx) return null;
+
+    const prevFrame = timelineFrames[prevIdx];
+    const nextFrame = timelineFrames[nextIdx];
+    const t = (clampedIdx - prevIdx) / (nextIdx - prevIdx);
+    return {
+      prevUrl: prevFrame.dataUrl,
+      nextUrl: nextFrame.dataUrl,
+      prevLabel: prevFrame.label,
+      nextLabel: nextFrame.label,
+      t,
+    };
+  }, [clampedIdx, timelineFrames]);
+
+  useEffect(() => {
+    if (!smartGuessEnabled || isPlaying || !guessNeighbors) {
+      setFrameGuess(null);
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      computeOfflineFrameGuess({
+        prevUrl: guessNeighbors.prevUrl,
+        nextUrl: guessNeighbors.nextUrl,
+        t: guessNeighbors.t,
+        width: currentProject.width,
+        height: currentProject.height,
+        prevLabel: guessNeighbors.prevLabel,
+        nextLabel: guessNeighbors.nextLabel,
+      })
+        .then((res) => {
+          if (!cancelled) setFrameGuess(res);
+        })
+        .catch(() => {
+          if (!cancelled) setFrameGuess(null);
+        });
+    }, 60);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [
+    currentProject.height,
+    currentProject.width,
+    guessNeighbors,
+    isPlaying,
+    smartGuessEnabled,
+  ]);
+
+  const makeDefaultFrameLayers = useCallback((seed: string): { layers: LayerItem[]; activeLayerId: string } => {
+    const safeSeed = seed.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const bgId = `l-${safeSeed}-1`;
+    const inkId = `l-${safeSeed}-2`;
+    return {
+      layers: [
+        {
+          id: bgId,
+          name: '1',
+          visible: true,
+          locked: false,
+          opacity: 1,
+          blendMode: 'source-over',
+          clipBelow: false,
+          alphaLock: false,
+        },
+        {
+          id: inkId,
+          name: '2',
+          visible: true,
+          locked: false,
+          opacity: 1,
+          blendMode: 'source-over',
+          clipBelow: false,
+          alphaLock: false,
+        },
+      ],
+      activeLayerId: inkId,
+    };
+  }, []);
+
+  const currentFrameLayerState = useMemo(
+    () => frameLayerMap[activeFrameStorageKey] ?? makeDefaultFrameLayers(activeFrame.id),
+    [activeFrame.id, activeFrameStorageKey, frameLayerMap, makeDefaultFrameLayers]
+  );
+  const layers = currentFrameLayerState.layers;
+  const activeLayerId = currentFrameLayerState.activeLayerId;
+
+  const setLayers = useCallback(
+    (updater: LayerItem[] | ((prev: LayerItem[]) => LayerItem[])) => {
+      const key = activeFrameStorageKeyRef.current;
+      const frameIdPart = key.split('::').slice(1).join('::') || 'empty';
+      setFrameLayerMap((prev) => {
+        const entry = prev[key] ?? makeDefaultFrameLayers(frameIdPart);
+        const nextLayers =
+          typeof updater === 'function' ? updater(entry.layers) : updater;
+        const nextActive = nextLayers.some((l) => l.id === entry.activeLayerId)
+          ? entry.activeLayerId
+          : nextLayers[nextLayers.length - 1]?.id || entry.activeLayerId;
+        return {
+          ...prev,
+          [key]: { layers: nextLayers, activeLayerId: nextActive },
+        };
+      });
+    },
+    [makeDefaultFrameLayers]
+  );
+
+  const setActiveLayerId = useCallback(
+    (nextId: string) => {
+      const key = activeFrameStorageKeyRef.current;
+      const frameIdPart = key.split('::').slice(1).join('::') || 'empty';
+      setFrameLayerMap((prev) => {
+        const entry = prev[key] ?? makeDefaultFrameLayers(frameIdPart);
+        return {
+          ...prev,
+          [key]: { ...entry, activeLayerId: nextId },
+        };
+      });
+    },
+    [makeDefaultFrameLayers]
+  );
+
   const totalUnits = useMemo(
     () => timelineFrames.reduce((acc, f) => acc + Math.max(1, f.duration || 1), 0),
     [timelineFrames]
@@ -1030,14 +1190,31 @@ export default function App() {
       addBlankFrame();
       return;
     }
+    const newId = `dup-${Date.now()}`;
     const copy: TimelineFrame = {
-      id: `dup-${Date.now()}`,
+      id: newId,
       role: 'inbetween',
       label: `F${String(inBetweens.length + 2).padStart(2, '0')}`,
       dataUrl: activeFrame.dataUrl,
       duration: activeFrame.duration || 1,
       edited: true,
     };
+    const srcStorageKey = activeFrameStorageKey;
+    const destStorageKey = `${currentProject.id}::${newId}`;
+    const srcEntry = frameLayerMap[srcStorageKey] ?? makeDefaultFrameLayers(activeFrame.id);
+    const layerIdMap: Record<string, string> = {};
+    const clonedLayers = srcEntry.layers.map((l, idx) => {
+      const freshId = `l-${newId}-${idx + 1}`;
+      layerIdMap[l.id] = freshId;
+      return { ...l, id: freshId };
+    });
+    const clonedActiveId = layerIdMap[srcEntry.activeLayerId] || clonedLayers[clonedLayers.length - 1]?.id || '';
+    canvasRef.current?.cloneFrameBuffer(srcStorageKey, destStorageKey, layerIdMap);
+    setFrameLayerMap((prev) => ({
+      ...prev,
+      [destStorageKey]: { layers: clonedLayers, activeLayerId: clonedActiveId },
+    }));
+
     const insertAt = Math.min(inBetweens.length, Math.max(0, clampedIdx));
     setInBetweens((prev) => {
       const next = [...prev];
@@ -1047,7 +1224,7 @@ export default function App() {
     setActiveFrameIdx(insertAt + 1);
     setFrameRevision((r) => r + 1);
     setShowTimelineDrawer(true);
-    showToast('Frame duplicated');
+    showToast('Frame duplicated (with its own separate layers)');
   };
 
   const deleteActiveFrame = () => {
@@ -1055,11 +1232,150 @@ export default function App() {
       showToast('Key A and Key B stay locked. Select a middle frame to delete.', 'error');
       return;
     }
+    const delStorageKey = activeFrameStorageKey;
+    canvasRef.current?.dropFrameBuffer(delStorageKey);
+    setFrameLayerMap((prev) => {
+      if (!(delStorageKey in prev)) return prev;
+      const next = { ...prev };
+      delete next[delStorageKey];
+      return next;
+    });
     const removeIdx = clampedIdx - 1;
     setInBetweens((prev) => prev.filter((_, i) => i !== removeIdx));
     setActiveFrameIdx((prev) => Math.max(0, prev - 1));
     setFrameRevision((r) => r + 1);
     showToast('Frame deleted');
+  };
+
+  const handleRunAutoColor = async (opts: {
+    referenceIndex: number;
+    scope: AutoColorScope;
+    lineThreshold: number;
+    bleedPx: number;
+    skipAlreadyColored: boolean;
+    separateColorLayer: boolean;
+  }) => {
+    const framesSnapshot = [...timelineFrames];
+    const targetIndices = framesSnapshot
+      .map((f, idx) => ({ f, idx }))
+      .filter(({ f, idx }) => {
+        if (idx === opts.referenceIndex || !f.dataUrl) return false;
+        if (opts.scope === 'forward') return idx > opts.referenceIndex;
+        if (opts.scope === 'backward') return idx < opts.referenceIndex;
+        return true;
+      })
+      .map(({ idx }) => idx);
+
+    if (targetIndices.length === 0) {
+      showToast('কোনো খালি টার্গেট ফ্রেম পাওয়া যায়নি।', 'error');
+      return;
+    }
+
+    setAutoColorRunning(true);
+    setAutoColorProgress({ done: 0, total: targetIndices.length, frameIdx: targetIndices[0] });
+    setIsPlaying(false);
+
+    try {
+      const results = await propagateColorsOffline(
+        framesSnapshot.map((f) => f.dataUrl || ''),
+        opts.referenceIndex,
+        targetIndices,
+        currentProject.width,
+        currentProject.height,
+        {
+          lineThreshold: opts.lineThreshold,
+          bleedPx: opts.bleedPx,
+          skipAlreadyColored: opts.skipAlreadyColored,
+          progress: (done, total, frameIdx) => {
+            setAutoColorProgress({ done, total, frameIdx });
+          },
+        }
+      );
+
+      let nextFirstUrl = firstFrameUrl;
+      let nextLastUrl = lastFrameUrl;
+      const nextInBetweens = [...inBetweens];
+      const layerUpdates: Record<string, { layers: LayerItem[]; activeLayerId: string }> = {};
+
+      for (const res of results) {
+        const frameObj = framesSnapshot[res.frameIndex];
+        if (!frameObj) continue;
+
+        if (res.frameIndex === 0) nextFirstUrl = res.coloredDataUrl;
+        else if (res.frameIndex === framesSnapshot.length - 1) nextLastUrl = res.coloredDataUrl;
+        else {
+          const midIdx = res.frameIndex - 1;
+          if (nextInBetweens[midIdx]) {
+            nextInBetweens[midIdx] = {
+              ...nextInBetweens[midIdx],
+              dataUrl: res.coloredDataUrl,
+              edited: true,
+            };
+          }
+        }
+
+        if (opts.separateColorLayer) {
+          const sKey = `${currentProject.id}::${frameObj.id}`;
+          const existing =
+            layerUpdates[sKey] ??
+            frameLayerMap[sKey] ??
+            makeDefaultFrameLayers(frameObj.id);
+          let colorLayerId = existing.layers.find((l) => l.name === 'Auto Color')?.id;
+          let updatedLayers = existing.layers;
+          if (!colorLayerId) {
+            colorLayerId = `l-autocolor-${frameObj.id.replace(/[^a-zA-Z0-9_-]/g, '_')}-${Date.now()}-${res.frameIndex}`;
+            const newLayer: LayerItem = {
+              id: colorLayerId,
+              name: 'Auto Color',
+              visible: true,
+              locked: false,
+              opacity: 1,
+              blendMode: 'source-over',
+              clipBelow: false,
+              alphaLock: false,
+            };
+            // Place Auto Color underneath the top line-art layer of this specific frame
+            updatedLayers = [newLayer, ...existing.layers];
+          }
+          layerUpdates[sKey] = {
+            layers: updatedLayers,
+            activeLayerId: existing.activeLayerId,
+          };
+          if (frameObj.dataUrl && !frameLayerMap[sKey] && sKey !== activeFrameStorageKey) {
+            await canvasRef.current?.applyLayerImageToFrame(
+              sKey,
+              existing.activeLayerId,
+              frameObj.dataUrl
+            );
+          }
+          await canvasRef.current?.applyLayerImageToFrame(
+            sKey,
+            colorLayerId,
+            res.colorLayerDataUrl
+          );
+        }
+      }
+
+      if (Object.keys(layerUpdates).length > 0) {
+        setFrameLayerMap((prev) => ({ ...prev, ...layerUpdates }));
+      }
+      if (nextFirstUrl !== firstFrameUrl) setFirstFrameUrl(nextFirstUrl);
+      if (nextLastUrl !== lastFrameUrl) setLastFrameUrl(nextLastUrl);
+      setInBetweens(nextInBetweens);
+      if (!opts.separateColorLayer) {
+        setFrameRevision((r) => r + 1);
+      }
+      setShowAutoColor(false);
+      showToast(`অফলাইনে ${results.length}টি ফ্রেম অটো-কালার হয়ে গেছে!`);
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : 'অটো-কালার করা যায়নি।',
+        'error'
+      );
+    } finally {
+      setAutoColorRunning(false);
+      setAutoColorProgress(null);
+    }
   };
 
   const setActiveFrameDuration = (duration: number) => {
@@ -1143,7 +1459,7 @@ export default function App() {
 
       if (inbetweenRenderMode === 'anime-pencil') {
         let animePlan: AnimePencilPlan;
-        if (engineMode === 'online' && navigator.onLine && routingMode !== 'direct') {
+        if (engineMode === 'online' && navigator.onLine && (onlineProvider === 'gemini' || routingMode !== 'direct')) {
           try {
             const res = await fetch('/api/inbetween/anime-pencil', {
               method: 'POST',
@@ -1685,7 +2001,7 @@ Preferred art style: ${drawStyle}.`;
       };
 
       let data: DirectorResponse & { error?: string };
-      if (routingMode === 'direct') {
+      if (routingMode === 'direct' && onlineProvider !== 'gemini') {
         data = await runDirectDirector();
       } else {
         try {
@@ -1990,42 +2306,15 @@ Preferred art style: ${drawStyle}.`;
       {showPermissionsModal && (
         <AppPermissionsModal onClose={() => setShowPermissionsModal(false)} />
       )}
-      {/* In-App Update Notification Banner */}
+      {/* Prominent In-App Live Update Popup Modal */}
       {availableUpdate && (
-        <div className="shrink-0 px-3 py-2 bg-[#0F172A] border-b border-amber-400/40 text-white flex flex-wrap items-center justify-between gap-2 z-50">
-          <div className="text-xs flex items-center gap-2 min-w-0">
-            <span className="px-1.5 py-0.5 rounded bg-amber-500/25 border border-amber-400/40 text-amber-200 font-mono text-[10px] shrink-0">
-              v{availableUpdate.version}
-            </span>
-            <span className="truncate">
-              {availableUpdate.notes || 'নতুন APK আপডেট পাওয়া গেছে!'}
-            </span>
-          </div>
-          <div className="flex items-center gap-1.5 shrink-0">
-            {availableUpdate.apkUrl && (
-              <a
-                href={availableUpdate.apkUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="px-2.5 py-1 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-[#0b1210] text-[11px] font-bold"
-              >
-                Update APK
-              </a>
-            )}
-            {!availableUpdate.mandatory && (
-              <button
-                type="button"
-                onClick={() => {
-                  saveDismissedVersion(availableUpdate.version);
-                  setAvailableUpdate(null);
-                }}
-                className="px-2 py-1 rounded-lg bg-white/10 hover:bg-white/20 text-[11px]"
-              >
-                Later
-              </button>
-            )}
-          </div>
-        </div>
+        <UpdateAvailableModal
+          manifest={availableUpdate}
+          onDismiss={() => {
+            saveDismissedVersion(availableUpdate.version);
+            setAvailableUpdate(null);
+          }}
+        />
       )}
       {/* Hidden File Inputs & Synced Audio */}
       <input
@@ -2107,13 +2396,15 @@ Preferred art style: ${drawStyle}.`;
                           ? 'API & Model Admin Panel'
                           : 'GitHub & Build Files'}
             </span>
-            <button
-              type="button"
-              onClick={() => setShowExport(true)}
-              className="px-3 py-1 text-xs font-medium rounded-md bg-[#2B7FF7] text-white"
-            >
-              Export
-            </button>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => setShowExport(true)}
+                className="px-3 py-1 text-xs font-medium rounded-md bg-[#2B7FF7] text-white"
+              >
+                Export
+              </button>
+            </div>
           </header>
 
           <main className="flex-1 min-h-0 flex flex-col overflow-hidden">
@@ -2312,7 +2603,7 @@ Preferred art style: ${drawStyle}.`;
                 onClick={() => canvasRef.current?.undo()}
                 disabled={!canUndo}
                 aria-label="Undo"
-                className="w-8 h-8 rounded-full bg-[#A1A1A6]/70 hover:bg-[#8E8E93] disabled:opacity-40 text-white flex items-center justify-center transition-colors"
+                className="btn-premium w-8 h-8 rounded-full bg-[#A1A1A6]/70 hover:bg-[#8E8E93] disabled:opacity-40 text-white flex items-center justify-center"
               >
                 <Undo2 className="w-4 h-4" />
               </button>
@@ -2321,20 +2612,20 @@ Preferred art style: ${drawStyle}.`;
                 onClick={() => canvasRef.current?.redo()}
                 disabled={!canRedo}
                 aria-label="Redo"
-                className="w-8 h-8 rounded-full bg-[#A1A1A6]/70 hover:bg-[#8E8E93] disabled:opacity-40 text-white flex items-center justify-center transition-colors"
+                className="btn-premium w-8 h-8 rounded-full bg-[#A1A1A6]/70 hover:bg-[#8E8E93] disabled:opacity-40 text-white flex items-center justify-center"
               >
                 <Redo2 className="w-4 h-4" />
               </button>
             </div>
 
-            {/* Right: Circular Utility Buttons matching video icon order */}
-            <div className="flex items-center gap-1.5 sm:gap-2 overflow-x-auto">
+            {/* Center/Right: Circular Utility Buttons */}
+            <div className="flex items-center gap-2 overflow-x-auto touch-manipulation">
               <button
                 type="button"
                 onClick={() => setBrush((b) => ({ ...b, kind: 'lasso' }))}
                 title="Lasso Select"
                 aria-label="Lasso Select"
-                className={`w-8 h-8 rounded-full flex items-center justify-center text-white transition-colors shrink-0 ${
+                className={`btn-premium w-9 h-9 rounded-full flex items-center justify-center text-white shrink-0 ${
                   brush.kind === 'lasso' || hasSelection ? 'bg-[#2B7FF7]' : 'bg-[#A1A1A6]/80 hover:bg-[#71717A]'
                 }`}
               >
@@ -2346,7 +2637,7 @@ Preferred art style: ${drawStyle}.`;
                 onClick={() => toggleSheet('stabilizer')}
                 title="Stabilizer & Force Fade"
                 aria-label="Stabilizer"
-                className={`w-8 h-8 rounded-full flex items-center justify-center text-white transition-colors shrink-0 ${
+                className={`btn-premium w-9 h-9 rounded-full flex items-center justify-center text-white shrink-0 ${
                   activeSheet === 'stabilizer' || stabilizerSettings.forceFade
                     ? 'bg-[#2B7FF7]'
                     : 'bg-[#A1A1A6]/80 hover:bg-[#71717A]'
@@ -2360,7 +2651,7 @@ Preferred art style: ${drawStyle}.`;
                 onClick={() => toggleSheet('shape')}
                 title="Drawing Tools / Shapes"
                 aria-label="Shape Tool"
-                className={`w-8 h-8 rounded-full flex items-center justify-center text-white transition-colors shrink-0 ${
+                className={`btn-premium w-9 h-9 rounded-full flex items-center justify-center text-white shrink-0 ${
                   activeSheet === 'shape' || shapeMode !== 'off'
                     ? 'bg-[#2B7FF7]'
                     : 'bg-[#A1A1A6]/80 hover:bg-[#71717A]'
@@ -2374,7 +2665,7 @@ Preferred art style: ${drawStyle}.`;
                 onClick={() => toggleSheet('ruler')}
                 title="Ruler & Symmetry Ruler"
                 aria-label="Ruler"
-                className={`w-8 h-8 rounded-full flex items-center justify-center text-white transition-colors shrink-0 ${
+                className={`btn-premium w-9 h-9 rounded-full flex items-center justify-center text-white shrink-0 ${
                   activeSheet === 'ruler' ||
                   rulerSettings.ruler !== 'off' ||
                   rulerSettings.symmetry !== 'off'
@@ -2387,84 +2678,16 @@ Preferred art style: ${drawStyle}.`;
 
               <button
                 type="button"
-                onClick={() => toggleSheet('assistant')}
-                title="AI Director (Voice / Text)"
-                aria-label="AI Director"
-                className={`w-8 h-8 rounded-full flex items-center justify-center text-white transition-colors shrink-0 shadow-sm ${
-                  activeSheet === 'assistant'
-                    ? 'bg-emerald-500 ring-2 ring-white/70'
-                    : 'bg-gradient-to-tr from-[#2B7FF7] to-[#7C3AED] hover:opacity-90'
-                }`}
-              >
-                <Sparkles className="w-4 h-4" />
-              </button>
-
-              <button
-                type="button"
                 onClick={() => {
                   setActiveSheet('none');
                   setIsPlaying(false);
-                  setMode('principles');
+                  setShowAnatomy3d(true);
                 }}
-                title={`12 Principles (${principles.length} active)`}
-                aria-label="12 Principles of Animation"
-                className="w-8 h-8 rounded-full bg-[#A1A1A6]/80 hover:bg-[#2B7FF7] text-white flex items-center justify-center transition-colors shrink-0"
+                title="3D Human Character Studio"
+                aria-label="3D Human Character Studio"
+                className="btn-premium w-9 h-9 rounded-full bg-amber-500 hover:bg-amber-400 text-[#181A22] flex items-center justify-center shrink-0 shadow-sm"
               >
-                <LayoutGrid className="w-4 h-4" />
-              </button>
-
-              <button
-                type="button"
-                onClick={() => photoInputRef.current?.click()}
-                title="Import Photo"
-                aria-label="Import Photo"
-                className="w-8 h-8 rounded-full bg-[#2B7FF7] hover:bg-[#1D6FE0] text-white flex items-center justify-center transition-colors shrink-0 shadow-sm"
-              >
-                <ImagePlus className="w-4 h-4" />
-              </button>
-
-              <button
-                type="button"
-                onClick={() => {
-                  setActiveSheet('none');
-                  setShowMaterials(true);
-                }}
-                title="Materials"
-                aria-label="Materials"
-                className="w-8 h-8 rounded-full bg-[#A1A1A6]/80 hover:bg-[#71717A] text-white flex items-center justify-center transition-colors shrink-0"
-              >
-                <ImageIcon className="w-4 h-4" />
-              </button>
-
-              <button
-                type="button"
-                onClick={() => {
-                  setActiveSheet('none');
-                  setIsPlaying(false);
-                  setMode('engine');
-                }}
-                title="Settings & Studio Admin"
-                aria-label="Settings & Studio Admin"
-                className="w-8 h-8 rounded-full bg-[#A1A1A6]/80 hover:bg-[#2B7FF7] text-white flex items-center justify-center transition-colors shrink-0"
-              >
-                <Settings className="w-4 h-4" />
-              </button>
-
-              <button
-                type="button"
-                onClick={() => toggleSheet('view')}
-                title="View Settings"
-                aria-label="View Settings"
-                className={`w-8 h-8 rounded-full flex items-center justify-center text-white transition-colors shrink-0 ${
-                  activeSheet === 'view' ||
-                  viewSettings.showGrid ||
-                  viewSettings.showMangaBorder ||
-                  viewSettings.showReference
-                    ? 'bg-[#2B7FF7]'
-                    : 'bg-[#A1A1A6]/80 hover:bg-[#71717A]'
-                }`}
-              >
-                <SlidersHorizontal className="w-4 h-4" />
+                <PersonStanding className="w-4 h-4" />
               </button>
             </div>
           </header>
@@ -2499,6 +2722,8 @@ Preferred art style: ${drawStyle}.`;
                   : null
               }
               showOnionSkin={showOnionSkin && !isPlaying}
+              frameGuess={frameGuess}
+              showFrameGuess={smartGuessEnabled && !isPlaying}
               showMotionArc={showMotionArc && !isPlaying}
               plan={plan}
               firstCentroid={firstCentroid}
@@ -2512,7 +2737,43 @@ Preferred art style: ${drawStyle}.`;
               }}
               initialActiveImage={activeFrame.dataUrl || null}
               activeFrameKey={`${currentProject.id}-${activeFrame.id}-${frameRevision}`}
+              frameStorageKey={activeFrameStorageKey}
             />
+
+            {/* Floating Offline Smart Frame-Guess Yellow Chip */}
+            {smartGuessEnabled && !isPlaying && frameGuess && (
+              <div
+                onClick={(e) => e.stopPropagation()}
+                className="absolute bottom-3 left-3 z-30 flex items-center gap-1.5 rounded-full bg-amber-400/95 text-[#1C1606] pl-2.5 pr-1.5 py-1 text-[10px] font-semibold shadow-lg ring-1 ring-amber-600/40 backdrop-blur-sm max-w-[90vw]"
+              >
+                <Sparkles className="w-3 h-3 text-amber-900 shrink-0" />
+                <span className="truncate">
+                  {Math.round(frameGuess.easedT * 100)}% · {frameGuess.summary}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (!canvasRef.current) return;
+                    void canvasRef.current.stampDataUrl(frameGuess.guideDataUrl).then(() => {
+                      showToast('Yellow guide stamped onto active layer');
+                    });
+                  }}
+                  title="Stamp yellow guide onto active layer to trace"
+                  className="px-2 py-0.5 rounded-full bg-[#1C1606] text-amber-300 hover:bg-black text-[10px] font-bold shrink-0"
+                >
+                  Stamp
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSmartGuessEnabled(false)}
+                  aria-label="Hide Frame Guess"
+                  title="Hide Smart Guess guide"
+                  className="w-4 h-4 rounded-full bg-amber-900/15 hover:bg-amber-900/25 flex items-center justify-center shrink-0"
+                >
+                  <X className="w-2.5 h-2.5" />
+                </button>
+              </div>
+            )}
 
             {/* Toast Notice */}
             {notice && (
@@ -2944,6 +3205,7 @@ Preferred art style: ${drawStyle}.`;
                 <LayerSheet
                   layers={layers}
                   activeLayerId={activeLayerId}
+                  frameLabel={`F${clampedIdx + 1}`}
                   hasSelection={hasSelection}
                   showPaperBg={showPaperBg}
                   layerBg={viewSettings.layerBg}
@@ -3548,7 +3810,7 @@ Preferred art style: ${drawStyle}.`;
                     title="Onion Skin"
                     aria-label="Onion Skin"
                     onClick={() => setShowOnionSkin((v) => !v)}
-                    className={`w-7 h-7 rounded-lg flex items-center justify-center border ${
+                    className={`w-8 h-8 rounded-lg flex items-center justify-center border transition-transform active:scale-95 touch-manipulation ${
                       showOnionSkin ? 'border-[#2B7FF7] bg-[#2B7FF7]/35 text-white' : 'border-white/20 text-white/70'
                     }`}
                   >
@@ -3556,10 +3818,23 @@ Preferred art style: ${drawStyle}.`;
                   </button>
                   <button
                     type="button"
+                    title="Smart Frame Guess (12 Principles · Offline)"
+                    aria-label="Smart Frame Guess"
+                    onClick={() => setSmartGuessEnabled((v) => !v)}
+                    className={`w-8 h-8 rounded-lg flex items-center justify-center border transition-transform active:scale-95 touch-manipulation ${
+                      smartGuessEnabled
+                        ? 'border-amber-400 bg-amber-400/30 text-amber-200'
+                        : 'border-white/20 text-white/70'
+                    }`}
+                  >
+                    <Sparkles className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
                     title="Motion Arc"
                     aria-label="Motion Arc"
                     onClick={() => setShowMotionArc((v) => !v)}
-                    className={`w-7 h-7 rounded-lg flex items-center justify-center border ${
+                    className={`w-8 h-8 rounded-lg flex items-center justify-center border transition-transform active:scale-95 touch-manipulation ${
                       showMotionArc ? 'border-[#34C759] bg-[#34C759]/30 text-white' : 'border-white/20 text-white/70'
                     }`}
                   >
@@ -3567,13 +3842,13 @@ Preferred art style: ${drawStyle}.`;
                   </button>
                 </div>
 
-                <div className="flex items-center gap-1 shrink-0">
+                <div className="flex items-center gap-1.5 shrink-0 touch-manipulation">
                   <button
                     type="button"
                     onClick={addBlankFrame}
                     title="Add Frame"
                     aria-label="Add Frame"
-                    className="w-7 h-7 rounded-lg bg-[#2B7FF7] hover:bg-[#1D6FE0] text-white flex items-center justify-center"
+                    className="w-8 h-8 rounded-lg bg-[#2B7FF7] hover:bg-[#1D6FE0] text-white flex items-center justify-center transition-transform active:scale-95 touch-manipulation"
                   >
                     <Plus className="w-4 h-4" />
                   </button>
@@ -3582,7 +3857,7 @@ Preferred art style: ${drawStyle}.`;
                     onClick={duplicateActiveFrame}
                     title="Duplicate Frame"
                     aria-label="Duplicate Frame"
-                    className="w-7 h-7 rounded-lg bg-white/15 hover:bg-white/25 text-white flex items-center justify-center"
+                    className="w-8 h-8 rounded-lg bg-white/15 hover:bg-white/25 text-white flex items-center justify-center transition-transform active:scale-95 touch-manipulation"
                   >
                     <Copy className="w-3.5 h-3.5" />
                   </button>
@@ -3592,26 +3867,16 @@ Preferred art style: ${drawStyle}.`;
                     disabled={activeFrame.role !== 'inbetween'}
                     title="Delete Frame"
                     aria-label="Delete Frame"
-                    className="w-7 h-7 rounded-lg bg-white/10 hover:bg-rose-500/35 text-rose-300 disabled:opacity-35 flex items-center justify-center"
+                    className="w-8 h-8 rounded-lg bg-white/10 hover:bg-rose-500/35 text-rose-300 disabled:opacity-35 flex items-center justify-center transition-transform active:scale-95 touch-manipulation"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setActiveFrameDuration(((activeFrame.duration || 1) % 6) + 1)}
-                    className="px-1.5 h-7 rounded-lg bg-white/10 hover:bg-white/20 font-mono text-[10px] inline-flex items-center gap-0.5"
-                    title="Frame Duration"
-                    aria-label="Frame Duration"
-                  >
-                    <Clock className="w-3 h-3" />
-                    {activeFrame.duration || 1}
                   </button>
                   <button
                     type="button"
                     onClick={() => photoInputRef.current?.click()}
                     title="Import Photo"
                     aria-label="Import Photo"
-                    className="w-7 h-7 rounded-lg bg-white/10 hover:bg-white/20 text-sky-300 flex items-center justify-center"
+                    className="w-8 h-8 rounded-lg bg-white/10 hover:bg-white/20 text-sky-300 flex items-center justify-center transition-transform active:scale-95 touch-manipulation"
                   >
                     <ImagePlus className="w-3.5 h-3.5" />
                   </button>
@@ -3620,47 +3885,16 @@ Preferred art style: ${drawStyle}.`;
                     onClick={() => audioInputRef.current?.click()}
                     title="Audio"
                     aria-label="Audio"
-                    className="w-7 h-7 rounded-lg bg-white/10 hover:bg-white/20 flex items-center justify-center"
+                    className="w-8 h-8 rounded-lg bg-white/10 hover:bg-white/20 flex items-center justify-center transition-transform active:scale-95 touch-manipulation"
                   >
                     <Music className="w-3.5 h-3.5 text-amber-400" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setPairSelectMode((v) => !v);
-                      if (pairSelectMode) {
-                        setPairA(null);
-                        setPairB(null);
-                      }
-                    }}
-                    title="Select any 2 frames (A↔B) to bridge continuously"
-                    aria-label="Pair Bridge Mode"
-                    className={`w-7 h-7 rounded-lg flex items-center justify-center border transition-colors ${
-                      pairSelectMode || pairA !== null
-                        ? 'bg-amber-500 border-amber-300 text-black'
-                        : 'bg-white/10 border-white/20 text-amber-300 hover:bg-white/20'
-                    }`}
-                  >
-                    <Link2 className="w-3.5 h-3.5" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setIsPlaying(false);
-                      setMode('inbetween');
-                    }}
-                    title="AI Tween"
-                    aria-label="AI Tween"
-                    className="w-7 h-7 rounded-lg bg-emerald-600/85 hover:bg-emerald-500 text-white flex items-center justify-center"
-                  >
-                    <Sparkles className="w-3.5 h-3.5" />
                   </button>
                   <button
                     type="button"
                     onClick={() => setShowTimelineDrawer(false)}
                     aria-label="Collapse frames bar"
                     title="Close"
-                    className="w-7 h-7 rounded-lg hover:bg-white/15 text-white/70 hover:text-white flex items-center justify-center"
+                    className="w-8 h-8 rounded-lg hover:bg-white/15 text-white/70 hover:text-white flex items-center justify-center transition-transform active:scale-95 touch-manipulation"
                   >
                     <X className="w-3.5 h-3.5" />
                   </button>
@@ -3935,16 +4169,6 @@ Preferred art style: ${drawStyle}.`;
               onClick={(e) => e.stopPropagation()}
               className="shrink-0 bg-[#E5E5E7]/90 border-t border-white/60 px-2.5 pt-2 pb-1.5 flex items-center gap-2 z-20"
             >
-              {/* Left: 1/N frame indicator */}
-              <button
-                type="button"
-                onClick={() => setShowTimelineDrawer((v) => !v)}
-                className="text-[11px] font-mono tabular-nums font-semibold text-[#18181B] px-1.5 py-1 rounded hover:bg-black/10 whitespace-nowrap shrink-0"
-                title="Toggle animation timeline"
-              >
-                {clampedIdx + 1}/{timelineFrames.length || 1}
-              </button>
-
               {/* Center: Live Brush Dot + Thickness & Opacity Blue Sliders */}
               <div className="flex-1 min-w-0 flex flex-col gap-1.5 max-w-xl mx-auto">
                 <div className="flex items-center gap-2">
@@ -4068,7 +4292,7 @@ Preferred art style: ${drawStyle}.`;
               }
               title="Swap Brush / Eraser"
               aria-label="Swap Brush or Eraser"
-              className="w-10 h-10 flex items-center justify-center rounded-lg hover:bg-white/15"
+              className="btn-premium w-10 h-10 flex items-center justify-center rounded-xl hover:bg-white/15"
             >
               {brush.kind === 'eraser' ? (
                 <PenTool className="w-5 h-5" />
@@ -4083,7 +4307,7 @@ Preferred art style: ${drawStyle}.`;
               onClick={() => toggleSheet('tools')}
               title="Tools"
               aria-label="Tools"
-              className={`w-10 h-10 flex items-center justify-center rounded-lg transition-colors ${
+              className={`btn-premium w-10 h-10 flex items-center justify-center rounded-xl ${
                 activeSheet === 'tools' ? 'bg-white/25' : 'hover:bg-white/15'
               }`}
             >
@@ -4096,7 +4320,7 @@ Preferred art style: ${drawStyle}.`;
               onClick={() => toggleSheet('brushes')}
               title="Brush Library"
               aria-label="Brush Library"
-              className={`w-9 h-9 rounded-full border-2 flex items-center justify-center overflow-hidden ${
+              className={`btn-premium w-9 h-9 rounded-full border-2 flex items-center justify-center overflow-hidden ${
                 activeSheet === 'brushes' ? 'border-[#2B7FF7]' : 'border-white/60'
               }`}
             >
@@ -4192,7 +4416,7 @@ Preferred art style: ${drawStyle}.`;
 
       {viewSettings.showReference && mode === 'studio' && (
         <ReferenceWindow
-          defaultImageUrl={firstFrameUrl}
+          defaultImageUrl={refOverrideUrl || firstFrameUrl}
           onClose={() => setViewSettings((v) => ({ ...v, showReference: false }))}
         />
       )}
@@ -4217,6 +4441,36 @@ Preferred art style: ${drawStyle}.`;
           fps={fps}
           grade={grade}
           onClose={() => setShowExport(false)}
+        />
+      )}
+      {showAutoColor && (
+        <AutoColorModal
+          frames={timelineFrames}
+          activeFrameIdx={clampedIdx}
+          running={autoColorRunning}
+          progress={autoColorProgress}
+          onRun={(opts) => void handleRunAutoColor(opts)}
+          onClose={() => {
+            if (!autoColorRunning) setShowAutoColor(false);
+          }}
+        />
+      )}
+      {showAnatomy3d && (
+        <AnatomyPoseModal
+          onClose={() => setShowAnatomy3d(false)}
+          onStampToLayer={(dataUrl) => {
+            if (!canvasRef.current) return;
+            void canvasRef.current.stampDataUrl(dataUrl).then(() => {
+              setShowAnatomy3d(false);
+              showToast('3D anatomy pose inserted onto active layer');
+            });
+          }}
+          onSendToReference={(dataUrl) => {
+            setRefOverrideUrl(dataUrl);
+            setViewSettings((v) => ({ ...v, showReference: true }));
+            setShowAnatomy3d(false);
+            showToast('3D pose opened in Reference Window');
+          }}
         />
       )}
     </div>

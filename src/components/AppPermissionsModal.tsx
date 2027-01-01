@@ -71,14 +71,20 @@ export function AppPermissionsModal({ onClose }: AppPermissionsModalProps) {
                 </span>
               ) : (
                 <span className="text-[10px] text-amber-300 font-semibold">
-                  {notifState === 'denied' ? 'Blocked' : 'Permission Needed'}
+                  {notifState === 'denied'
+                    ? 'Blocked'
+                    : notifState === 'unsupported'
+                      ? 'Android App Settings'
+                      : 'Permission Needed'}
                 </span>
               )}
             </div>
-            <p className="text-[11px] text-white/60">
-              নতুন ভার্সন প্রকাশ হলেই আপনার ফোনে সাথে সাথে অ্যালার্ট দেখাবে।
+            <p className="text-[11px] text-white/60 leading-relaxed">
+              {notifState === 'unsupported'
+                ? 'ফোনের Settings → Apps → KomaFlow Studio → Notifications থেকে চালু রাখুন। অ্যাপের ভেতরে লাইভ আপডেট পপ-আপ সবসময় সরাসরি দেখাবে।'
+                : 'নতুন ভার্সন প্রকাশ হলেই আপনার ফোনে সাথে সাথে অ্যালার্ট দেখাবে।'}
             </p>
-            {notifState !== 'granted' && (
+            {notifState !== 'granted' && notifState !== 'unsupported' && (
               <button
                 type="button"
                 onClick={() => void handleRequestNotifications()}

@@ -342,6 +342,27 @@ export function AppUpdateCard({
           Test Notification
         </button>
 
+        <button
+          type="button"
+          onClick={() => {
+            onUpdateFound(
+              latestRemoteUpdate || {
+                appName: 'KomaFlow Studio',
+                version: '1.2.1',
+                buildNumber: CURRENT_BUILD_NUMBER + 1,
+                releaseDate: new Date().toISOString().slice(0, 10),
+                notes:
+                  'এভাবেই নতুন আপডেট এলে সবার অ্যাপে সরাসরি পপ-আপ নোটিফিকেশন দেখাবে। নিচের Refresh বা Download APK বাটন দিয়ে আপডেট করা যাবে।',
+                mandatory: false,
+              }
+            );
+          }}
+          className="px-3 py-2 rounded-xl bg-amber-400 hover:bg-amber-300 text-[#141519] text-xs font-bold inline-flex items-center gap-1.5"
+        >
+          <Rocket className="w-3.5 h-3.5" />
+          Preview Popup
+        </button>
+
         {status?.manifest?.apkUrl && status.type === 'update' && (
           <a
             href={status.manifest.apkUrl}

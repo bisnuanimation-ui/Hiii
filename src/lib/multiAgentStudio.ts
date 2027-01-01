@@ -926,7 +926,8 @@ export async function runMultiAgentFrameStudio(
 
     const directCfg = options.directConfig as DirectVaultConfig | null | undefined;
     const canTryDirect =
-      options.routingMode === 'direct' || (options.routingMode === 'auto' && Boolean(directCfg));
+      options.onlineProvider !== 'gemini' &&
+      (options.routingMode === 'direct' || (options.routingMode === 'auto' && Boolean(directCfg)));
 
     if (canTryDirect && directCfg) {
       try {
@@ -948,7 +949,7 @@ export async function runMultiAgentFrameStudio(
       }
     }
 
-    if (plan === localFallback && options.routingMode !== 'direct') {
+    if (plan === localFallback && (options.onlineProvider === 'gemini' || options.routingMode !== 'direct')) {
       try {
         const resp = await fetch('/api/agents/frame-studio', {
           method: 'POST',

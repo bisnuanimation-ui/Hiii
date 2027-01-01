@@ -22,9 +22,45 @@
   }
 
   button,
-  [role="button"] {
+  [role="button"],
+  select,
+  input[type="range"] {
     cursor: pointer;
+    touch-action: manipulation;
+    -webkit-tap-highlight-color: transparent;
   }
+}
+
+@keyframes studioPopIn {
+  0% {
+    opacity: 0;
+    transform: translateY(8px) scale(0.97);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.btn-premium {
+  transition:
+    transform 220ms cubic-bezier(0.34, 1.56, 0.64, 1),
+    background-color 180ms ease,
+    border-color 180ms ease,
+    box-shadow 200ms ease,
+    color 180ms ease;
+}
+
+.btn-premium:hover:not(:disabled) {
+  transform: translateY(-1px) scale(1.03);
+}
+
+.btn-premium:active:not(:disabled) {
+  transform: scale(0.9);
+}
+
+.panel-pop-in {
+  animation: studioPopIn 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
 .canvas-checkerboard {

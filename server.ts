@@ -545,17 +545,26 @@ function getGeminiClient(): { ai: GoogleGenAI; model: string } | null {
   return { ai, model: eff.model || DEFAULT_MODELS.gemini };
 }
 
+function hasValidResponseSchema(schema?: Record<string, unknown>): boolean {
+  if (!schema || typeof schema !== 'object') return false;
+  if (schema.type === 'object') {
+    const props = schema.properties;
+    return Boolean(props && typeof props === 'object' && Object.keys(props as Record<string, unknown>).length > 0);
+  }
+  return typeof schema.type === 'string';
+}
+
 async function callGeminiStructured(opts: {
   modelOverride?: string;
   systemInstruction: string;
   promptText: string;
   images: ImagePart[];
-  schema: Record<string, unknown>;
+  schema?: Record<string, unknown>;
 }): Promise<{ text: string; modelUsed: string }> {
   const client = getGeminiClient();
   if (!client) {
     throw new Error(
-      'GEMINI_API_KEY is not configured. Add it in Admin Panel or Settings > Secrets.'
+      'GEMINI_API_KEY is not configured. Add it in Settings > Secrets.'
     );
   }
   const model = (opts.modelOverride || client.model || DEFAULT_MODELS.gemini).trim();
@@ -570,6 +579,17 @@ async function callGeminiStructured(opts: {
       })),
       { type: 'text', text: opts.promptText },
     ];
+    const responseFormat: {
+      type: 'text';
+      mime_type: 'application/json';
+      schema?: Record<string, unknown>;
+    } = {
+      type: 'text',
+      mime_type: 'application/json',
+    };
+    if (hasValidResponseSchema(opts.schema)) {
+      responseFormat.schema = opts.schema;
+    }
     const interaction = await client.ai.interactions.create({
       model: 'gemini-helium',
       store: false,
@@ -578,18 +598,14 @@ async function callGeminiStructured(opts: {
         thinking_level: 'low',
       },
       input: inputParts,
-      response_format: {
-        type: 'text',
-        mime_type: 'application/json',
-        schema: opts.schema,
-      },
+      response_format: responseFormat,
     });
     const rawText = interaction.output_text?.trim();
     if (!rawText) throw new Error('Gemini returned an empty response.');
     return { text: extractJsonObject(rawText), modelUsed: model };
   }
 
-  // Standard Gemini model IDs configured from Admin Panel (e.g. gemini-2.5-flash, gemini-2.5-pro)
+  // Standard Gemini model IDs configured on the server
   const parts: Array<
     { text: string } | { inlineData: { mimeType: string; data: string } }
   > = [
@@ -1922,13 +1938,82 @@ Produce 3 rich, distinct keyframes (keyA, keyB, keyC) plus custom layoutStrokes 
         systemInstruction,
         promptText,
         images,
-        schema: { type: 'object' },
       });
       const parsed = JSON.parse(result.text) as Record<string, unknown>;
-      res.json({ ...parsed, engine: `gemini:${getEffectiveProvider('gemini').model}` });
+      res.json({ ...parsed, engine: `gemini:${result.modelUsed}` });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Unexpected server error';
       res.status(502).json({ error: `Multi-agent planner failed: ${msg}` });
+    }
+  });
+
+  // Server-side Gemini proxy so all Gemini calls use process.env.GEMINI_API_KEY
+  app.post('/api/gemini/generate', async (req, res) => {
+    try {
+      const body = req.body as {
+        modelOverride?: unknown;
+        systemInstruction?: unknown;
+        promptText?: unknown;
+        imageDataUrls?: unknown;
+        schema?: unknown;
+      };
+      const promptText =
+        typeof body?.promptText === 'string' ? body.promptText.trim().slice(0, 40_000) : '';
+      const systemInstruction =
+        typeof body?.systemInstruction === 'string'
+          ? body.systemInstruction.trim().slice(0, 20_000)
+          : 'Reply with strict valid JSON only.';
+      if (!promptText) {
+        res.status(400).json({ error: 'promptText is required.' });
+        return;
+      }
+      const modelOverride =
+        typeof body?.modelOverride === 'string' && body.modelOverride.trim()
+          ? body.modelOverride.trim().slice(0, 120)
+          : undefined;
+      const rawImages = Array.isArray(body?.imageDataUrls) ? body.imageDataUrls.slice(0, 6) : [];
+      const images = rawImages
+        .map((url) => parseDataUrl(url))
+        .filter((x): x is ImagePart => Boolean(x));
+      const schema =
+        body?.schema && typeof body.schema === 'object' && !Array.isArray(body.schema)
+          ? (body.schema as Record<string, unknown>)
+          : undefined;
+
+      const result = await callGeminiStructured({
+        modelOverride,
+        systemInstruction,
+        promptText,
+        images,
+        schema,
+      });
+      res.json({ text: result.text, provider: 'gemini', model: result.modelUsed });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Gemini request failed.';
+      const status = msg.includes('GEMINI_API_KEY is not configured') ? 503 : 502;
+      res.status(status).json({ error: msg });
+    }
+  });
+
+  app.post('/api/gemini/test', async (req, res) => {
+    const start = Date.now();
+    try {
+      const body = req.body as { modelOverride?: unknown };
+      const modelOverride =
+        typeof body?.modelOverride === 'string' && body.modelOverride.trim()
+          ? body.modelOverride.trim().slice(0, 120)
+          : undefined;
+      const result = await callGeminiStructured({
+        modelOverride,
+        systemInstruction: 'Reply with JSON only.',
+        promptText: 'Return {"status":"ok"}',
+        images: [],
+      });
+      res.json({ ok: true, latencyMs: Date.now() - start, model: result.modelUsed });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Gemini connection test failed.';
+      const status = msg.includes('GEMINI_API_KEY is not configured') ? 503 : 502;
+      res.status(status).json({ error: msg });
     }
   });
 

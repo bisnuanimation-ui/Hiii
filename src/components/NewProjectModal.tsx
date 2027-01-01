@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { ProjectRecord } from '../types/studio';
 import { RigPresetId } from '../lib/sampleRigs';
-import { ChevronDown, ChevronUp, FilePlus2, Minus, Pencil, Plus, X } from 'lucide-react';
+import { ChevronDown, ChevronUp, Minus, Pencil, Plus, X } from 'lucide-react';
 
 interface NewProjectModalProps {
   currentProject: ProjectRecord;
@@ -12,81 +12,110 @@ interface NewProjectModalProps {
   onClose: () => void;
 }
 
-interface PresetRow {
+interface ResolutionTier {
   id: string;
-  label: string;
-  sub?: string;
+  tierLabel: string;
+  shortLabel: string;
+  qualityTag: '4K' | '2K' | 'FHD' | 'HD' | 'SD' | 'LOW';
   w: number;
   h: number;
-  ratioClass: string;
-  editable?: boolean;
-  tiers?: Array<{ tier: string; w: number; h: number }>;
 }
 
-const ILLUSTRATION_ROWS: PresetRow[] = [
-  { id: 'custom', label: 'Custom', w: 2000, h: 2000, ratioClass: 'w-5 h-5 border-dashed', editable: true },
-  { id: 'hd_q', label: 'HD (Quality)', w: 1440, h: 3224, ratioClass: 'w-3.5 h-6' },
-  { id: 'sq_2k', label: '1 : 1 (2K)', w: 2048, h: 2048, ratioClass: 'w-5 h-5' },
-  { id: 'p34_2k', label: '3 : 4 (2K)', w: 1536, h: 2048, ratioClass: 'w-4 h-5' },
-  { id: 'p916_2k', label: '9 : 16 (2K)', w: 1080, h: 1920, ratioClass: 'w-3.5 h-5.5' },
-  { id: 'x_hdr', label: 'X Header', w: 1500, h: 500, ratioClass: 'w-6 h-3' },
-  { id: 'stamp', label: 'Chat Stamp', w: 370, h: 320, ratioClass: 'w-5 h-4' },
-  { id: 'vert', label: 'Vertical', w: 690, h: 4096, ratioClass: 'w-2.5 h-6' },
-];
+interface PlatformPresetRow {
+  id: string;
+  platform: string;
+  aspect: string;
+  ratioClass: string;
+  defaultTierIdx: number;
+  tiers: ResolutionTier[];
+}
 
-const PRINT_ROWS: PresetRow[] = [
-  { id: 'manga', label: 'Manga Manuscript', w: 1476, h: 2085, ratioClass: 'w-4 h-5' },
-  { id: 'postcard', label: 'Postcard (JP)', sub: '300 dpi', w: 1181, h: 1748, ratioClass: 'w-3.5 h-5' },
-  { id: 'a4', label: 'A4', sub: '150 dpi', w: 1240, h: 1754, ratioClass: 'w-4 h-5' },
-  { id: 'a5', label: 'A5', sub: '150 dpi', w: 874, h: 1240, ratioClass: 'w-4 h-5' },
-  { id: 'b4', label: 'B4', sub: '150 dpi', w: 1476, h: 2085, ratioClass: 'w-4 h-5' },
-  { id: 'b5', label: 'B5', sub: '150 dpi', w: 1039, h: 1476, ratioClass: 'w-4 h-5' },
-];
-
-const ANIMATION_ROWS: PresetRow[] = [
+const ANIMATION_PLATFORMS: PlatformPresetRow[] = [
   {
-    id: 'a_11',
-    label: '1 : 1 (LLD)',
-    w: 640,
-    h: 640,
-    ratioClass: 'w-5 h-5',
-    tiers: [
-      { tier: '1 : 1 (LLD)', w: 640, h: 640 },
-      { tier: '1 : 1 (LD)', w: 800, h: 800 },
-      { tier: '1 : 1 (SD)', w: 1024, h: 1024 },
-    ],
-  },
-  {
-    id: 'a_34',
-    label: '3 : 4 (LD)',
-    w: 640,
-    h: 480,
-    ratioClass: 'w-5 h-4',
-    tiers: [
-      { tier: '3 : 4 (LLD)', w: 256, h: 192 },
-      { tier: '3 : 4 (LD)', w: 640, h: 480 },
-      { tier: '3 : 4 (SD)', w: 1024, h: 768 },
-      { tier: '3 : 4 (HD)', w: 1280, h: 960 },
-    ],
-  },
-  {
-    id: 'a_916',
-    label: '16 : 9 (SD)',
-    w: 1280,
-    h: 720,
+    id: 'youtube_16_9',
+    platform: 'YouTube / Widescreen',
+    aspect: '16 : 9',
     ratioClass: 'w-6 h-3.5',
+    defaultTierIdx: 2, // 1080p default, expandable up to 4K and down to 360p Low
     tiers: [
-      { tier: '16 : 9 (SD)', w: 1280, h: 720 },
-      { tier: '16 : 9 (HD)', w: 1920, h: 1080 },
+      { id: '4k', tierLabel: '4K UHD', shortLabel: '4K', qualityTag: '4K', w: 3840, h: 2160 },
+      { id: '2k', tierLabel: '2K QHD', shortLabel: '2K', qualityTag: '2K', w: 2560, h: 1440 },
+      { id: '1080p', tierLabel: 'Full HD 1080p', shortLabel: '1080p', qualityTag: 'FHD', w: 1920, h: 1080 },
+      { id: '720p', tierLabel: 'HD 720p', shortLabel: '720p', qualityTag: 'HD', w: 1280, h: 720 },
+      { id: '480p', tierLabel: 'SD 480p', shortLabel: '480p', qualityTag: 'SD', w: 854, h: 480 },
+      { id: '360p', tierLabel: 'Low Draft 360p', shortLabel: 'Low', qualityTag: 'LOW', w: 640, h: 360 },
     ],
   },
   {
-    id: 'a_custom',
-    label: 'Custom',
-    w: 960,
-    h: 640,
-    ratioClass: 'w-5 h-5 border-dashed',
-    editable: true,
+    id: 'reels_9_16',
+    platform: 'Reels / Shorts / TikTok',
+    aspect: '9 : 16',
+    ratioClass: 'w-3.5 h-6',
+    defaultTierIdx: 2,
+    tiers: [
+      { id: '4k', tierLabel: '4K Vertical', shortLabel: '4K', qualityTag: '4K', w: 2160, h: 3840 },
+      { id: '2k', tierLabel: '2K Vertical', shortLabel: '2K', qualityTag: '2K', w: 1440, h: 2560 },
+      { id: '1080p', tierLabel: 'Full HD 1080p', shortLabel: '1080p', qualityTag: 'FHD', w: 1080, h: 1920 },
+      { id: '720p', tierLabel: 'HD 720p', shortLabel: '720p', qualityTag: 'HD', w: 720, h: 1280 },
+      { id: '480p', tierLabel: 'SD 480p', shortLabel: '480p', qualityTag: 'SD', w: 480, h: 854 },
+      { id: '360p', tierLabel: 'Low Draft 360p', shortLabel: 'Low', qualityTag: 'LOW', w: 360, h: 640 },
+    ],
+  },
+  {
+    id: 'instagram_4_5',
+    platform: 'Instagram Feed',
+    aspect: '4 : 5',
+    ratioClass: 'w-4 h-5',
+    defaultTierIdx: 2,
+    tiers: [
+      { id: '4k', tierLabel: '4K Portrait', shortLabel: '4K', qualityTag: '4K', w: 2160, h: 2700 },
+      { id: '2k', tierLabel: '2K Portrait', shortLabel: '2K', qualityTag: '2K', w: 1440, h: 1800 },
+      { id: '1080p', tierLabel: 'Full HD', shortLabel: '1080p', qualityTag: 'FHD', w: 1080, h: 1350 },
+      { id: '720p', tierLabel: 'HD 720p', shortLabel: '720p', qualityTag: 'HD', w: 720, h: 900 },
+      { id: '480p', tierLabel: 'Low Draft', shortLabel: 'Low', qualityTag: 'LOW', w: 480, h: 600 },
+    ],
+  },
+  {
+    id: 'square_1_1',
+    platform: 'Square Social',
+    aspect: '1 : 1',
+    ratioClass: 'w-5 h-5',
+    defaultTierIdx: 2,
+    tiers: [
+      { id: '4k', tierLabel: '4K Square', shortLabel: '4K', qualityTag: '4K', w: 2160, h: 2160 },
+      { id: '2k', tierLabel: '2K Square', shortLabel: '2K', qualityTag: '2K', w: 1440, h: 1440 },
+      { id: '1080p', tierLabel: 'Full HD', shortLabel: '1080p', qualityTag: 'FHD', w: 1080, h: 1080 },
+      { id: '720p', tierLabel: 'HD 720p', shortLabel: '720p', qualityTag: 'HD', w: 720, h: 720 },
+      { id: '480p', tierLabel: 'Low Draft', shortLabel: 'Low', qualityTag: 'LOW', w: 480, h: 480 },
+    ],
+  },
+  {
+    id: 'anime_4_3',
+    platform: 'Classic Anime / TV',
+    aspect: '4 : 3',
+    ratioClass: 'w-5 h-4',
+    defaultTierIdx: 3,
+    tiers: [
+      { id: '4k', tierLabel: '4K (4:3)', shortLabel: '4K', qualityTag: '4K', w: 2880, h: 2160 },
+      { id: '2k', tierLabel: '2K (4:3)', shortLabel: '2K', qualityTag: '2K', w: 1920, h: 1440 },
+      { id: '1080p', tierLabel: 'Full HD (4:3)', shortLabel: '1080p', qualityTag: 'FHD', w: 1440, h: 1080 },
+      { id: '720p', tierLabel: 'HD 720p', shortLabel: '720p', qualityTag: 'HD', w: 960, h: 720 },
+      { id: '480p', tierLabel: 'SD 480p', shortLabel: '480p', qualityTag: 'SD', w: 640, h: 480 },
+      { id: '360p', tierLabel: 'Low Draft', shortLabel: 'Low', qualityTag: 'LOW', w: 480, h: 360 },
+    ],
+  },
+  {
+    id: 'cinema_21_9',
+    platform: 'Cinema / Ultrawide',
+    aspect: '21 : 9',
+    ratioClass: 'w-6 h-2.5',
+    defaultTierIdx: 1,
+    tiers: [
+      { id: '4k', tierLabel: '4K Cinema', shortLabel: '4K', qualityTag: '4K', w: 3840, h: 1644 },
+      { id: '2k', tierLabel: '2K Cinema', shortLabel: '2K', qualityTag: '2K', w: 2560, h: 1080 },
+      { id: '720p', tierLabel: 'HD 720p', shortLabel: '720p', qualityTag: 'HD', w: 1680, h: 720 },
+      { id: '480p', tierLabel: 'Low Draft', shortLabel: 'Low', qualityTag: 'LOW', w: 1120, h: 480 },
+    ],
   },
 ];
 
@@ -95,17 +124,23 @@ export function NewProjectModal({
   onCreateProject,
   onClose,
 }: NewProjectModalProps) {
-  const [customW, setCustomW] = useState(960);
-  const [customH, setCustomH] = useState(640);
+  const [selectedTiers, setSelectedTiers] = useState<Record<string, number>>(() => {
+    const map: Record<string, number> = {};
+    ANIMATION_PLATFORMS.forEach((p) => {
+      map[p.id] = p.defaultTierIdx;
+    });
+    return map;
+  });
+  const [expandedPlatformId, setExpandedPlatformId] = useState<string | null>('youtube_16_9');
+  const [customW, setCustomW] = useState(1920);
+  const [customH, setCustomH] = useState(1080);
   const [showCustomEdit, setShowCustomEdit] = useState(false);
   const [projectName, setProjectName] = useState('');
 
-  const [openTierId, setOpenTierId] = useState<string | null>(null);
   const [fpsDialog, setFpsDialog] = useState<{ label: string; w: number; h: number } | null>(null);
   const [fps, setFps] = useState(12);
   const [runnerPhase, setRunnerPhase] = useState(0);
 
-  // Live animated running stick-figure ticker matching video 00:19
   useEffect(() => {
     if (!fpsDialog) return;
     const ms = Math.max(16, Math.round(1000 / Math.max(1, fps)));
@@ -115,13 +150,19 @@ export function NewProjectModal({
     return () => window.clearInterval(timer);
   }, [fps, fpsDialog]);
 
-  const createAndClose = (label: string, w: number, h: number, chosenFps = 12, rig: RigPresetId = 'blank') => {
+  const createAndClose = (
+    label: string,
+    w: number,
+    h: number,
+    chosenFps = 12,
+    rig: RigPresetId = 'blank'
+  ) => {
     const trimmed = projectName.trim();
     const project: ProjectRecord = {
       id: `proj-${Date.now()}`,
       name: trimmed || `${label} ${savedProjects.length + 1}`,
-      width: Math.max(256, Math.min(4096, w)),
-      height: Math.max(192, Math.min(4096, h)),
+      width: Math.max(240, Math.min(4096, Math.round(w))),
+      height: Math.max(240, Math.min(4096, Math.round(h))),
       fps: chosenFps,
       targetFrameCount: 12,
       paperColor: '#FFFFFF',
@@ -134,153 +175,175 @@ export function NewProjectModal({
   const stride = Math.sin((runnerPhase / 8) * Math.PI * 2) * 34;
   const bounce = Math.abs(Math.sin((runnerPhase / 8) * Math.PI * 2)) * 8;
 
-  const renderRow = (row: PresetRow, isAnimation = false) => (
-    <div key={row.id} className="relative border-b border-[#E4E4E7] bg-white">
-      <div className="flex items-center justify-between px-4 py-3 gap-3">
-        <button
-          type="button"
-          onClick={() => {
-            if (isAnimation) {
-              setFpsDialog({ label: row.label, w: row.w, h: row.h });
-            } else if (row.editable) {
-              setCustomW(row.w);
-              setCustomH(row.h);
-              setShowCustomEdit(true);
-            } else {
-              createAndClose(row.label, row.w, row.h, 12, 'blank');
-            }
-          }}
-          className="flex-1 flex items-center justify-between gap-3 text-left"
-        >
-          <div className="flex items-center gap-3 min-w-0">
-            <div className="w-7 flex items-center justify-center shrink-0">
-              <div className={`border-2 border-[#3F3F46] rounded-[1px] ${row.ratioClass}`} />
-            </div>
-            <span className="text-[14px] font-medium text-[#111827] truncate">{row.label}</span>
-          </div>
-          <span className="text-[13px] font-mono tabular-nums text-[#3F3F46] whitespace-nowrap">
-            {row.sub ? `${row.sub} ` : ''}
-            {row.w} x {row.h}
-          </span>
-        </button>
-
-        {row.editable && (
-          <button
-            type="button"
-            onClick={() => {
-              setCustomW(row.w);
-              setCustomH(row.h);
-              setShowCustomEdit(true);
-            }}
-            aria-label="Edit custom dimensions"
-            className="w-7 h-7 flex items-center justify-center text-[#52525B] hover:text-[#111827]"
-          >
-            <Pencil className="w-4 h-4" />
-          </button>
-        )}
-
-        {row.tiers && (
-          <button
-            type="button"
-            onClick={() => setOpenTierId((id) => (id === row.id ? null : row.id))}
-            aria-label="Choose resolution tier"
-            className="w-7 h-7 flex items-center justify-center text-[#52525B] hover:text-[#111827]"
-          >
-            {openTierId === row.id ? (
-              <ChevronUp className="w-4 h-4" />
-            ) : (
-              <ChevronDown className="w-4 h-4" />
-            )}
-          </button>
-        )}
-      </div>
-
-      {/* Exact Dark Resolution Tier Dropdown matching video 00:17–00:18 */}
-      {row.tiers && openTierId === row.id && (
-        <div className="absolute right-3 top-12 z-30 w-56 rounded-xl bg-[#27272A]/95 backdrop-blur-md text-white shadow-2xl border border-white/15 overflow-hidden">
-          {row.tiers.map((t) => (
-            <button
-              key={t.tier}
-              type="button"
-              onClick={() => {
-                setOpenTierId(null);
-                setFpsDialog({ label: t.tier, w: t.w, h: t.h });
-              }}
-              className="w-full px-3.5 py-2.5 flex items-center justify-between text-xs hover:bg-[#2B7FF7] transition-colors border-b border-white/10 last:border-b-0"
-            >
-              <span className="font-medium">{t.tier}</span>
-              <span className="font-mono tabular-nums text-white/80">
-                {t.w} x {t.h}
-              </span>
-            </button>
-          ))}
-        </div>
-      )}
-    </div>
-  );
-
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-0 sm:p-4"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-0 sm:p-4"
       onClick={onClose}
     >
       <div
         className="w-full h-full sm:h-auto sm:max-w-lg sm:max-h-[90vh] bg-[#F2F2F4] text-[#111827] sm:rounded-2xl shadow-2xl flex flex-col overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
-        {/* Top Bar matching video 00:13: bold "New" + X */}
         <div className="h-[48px] shrink-0 px-4 bg-[#E5E5E7] border-b border-[#D4D4D8] flex items-center justify-between">
-          <span className="text-[16px] font-bold text-[#111827]">New</span>
+          <span className="text-[16px] font-bold text-[#111827]">New Animation</span>
           <button
             type="button"
             onClick={onClose}
             aria-label="Close"
-            className="w-8 h-8 flex items-center justify-center text-[#111827] hover:bg-black/10 rounded-full"
+            className="w-9 h-9 flex items-center justify-center text-[#111827] hover:bg-black/10 rounded-full"
           >
             <X className="w-5 h-5" />
           </button>
         </div>
 
-        {/* Scrollable Vertical Preset Rows */}
         <div className="flex-1 overflow-y-auto studio-scroll">
-          {/* Project Name + Quick Blank File Creation */}
-          <div className="border-b border-[#E4E4E7] bg-white p-3.5 space-y-2.5">
+          <div className="border-b border-[#E4E4E7] bg-white px-4 py-3">
             <input
               type="text"
               value={projectName}
               onChange={(e) => setProjectName(e.target.value)}
-              placeholder="প্রজেক্ট বা নতুন ফাইলের নাম লিখুন (যেমন: Episode 1)"
+              placeholder="প্রজেক্টের নাম লিখুন (যেমন: Scene 01)"
               className="w-full px-3 py-2 text-xs rounded-lg border border-[#D4D4D8] bg-[#FAFAFA] text-[#111827] focus:outline-none focus:ring-2 focus:ring-[#2B7FF7]"
             />
-            <button
-              type="button"
-              onClick={() => createAndClose('Blank File', 960, 640, 12, 'blank')}
-              className="w-full px-3.5 py-2.5 rounded-lg bg-[#2B7FF7] hover:bg-[#1d6fe6] text-white flex items-center justify-center gap-2 text-xs font-semibold transition-colors"
-            >
-              <FilePlus2 className="w-4 h-4" />
-              Create New Blank File (Empty Canvas)
-            </button>
           </div>
 
-          <div className="px-4 py-1.5 text-xs font-semibold text-[#52525B] bg-[#EBEBED]">
-            Illustration
+          <div className="px-4 py-1.5 text-xs font-semibold text-[#52525B] bg-[#EBEBED] flex items-center justify-between">
+            <span>Animation Platforms</span>
+            <span className="text-[11px] font-normal text-[#71717A]">Low 360p — 4K UHD</span>
           </div>
-          {ILLUSTRATION_ROWS.map((row) => renderRow(row, false))}
 
-          <div className="px-4 py-1.5 text-xs font-semibold text-[#52525B] bg-[#EBEBED]">
-            For Printing
-          </div>
-          {PRINT_ROWS.map((row) => renderRow(row, false))}
+          {ANIMATION_PLATFORMS.map((row) => {
+            const tierIdx = selectedTiers[row.id] ?? row.defaultTierIdx;
+            const activeTier = row.tiers[tierIdx] ?? row.tiers[0];
+            const isExpanded = expandedPlatformId === row.id;
 
-          <div className="px-4 py-1.5 text-xs font-semibold text-[#52525B] bg-[#EBEBED]">
-            Animation
-          </div>
-          {ANIMATION_ROWS.map((row) => renderRow(row, true))}
+            return (
+              <div key={row.id} className="border-b border-[#E4E4E7] bg-white">
+                <div className="flex items-center justify-between px-4 py-3 gap-2 min-h-[56px]">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setFpsDialog({
+                        label: `${row.platform} (${activeTier.shortLabel})`,
+                        w: activeTier.w,
+                        h: activeTier.h,
+                      })
+                    }
+                    className="flex-1 flex items-center justify-between gap-2 text-left min-w-0"
+                  >
+                    <div className="flex items-center gap-3 min-w-0">
+                      <div className="w-7 flex items-center justify-center shrink-0">
+                        <div className={`border-2 border-[#3F3F46] rounded-[2px] ${row.ratioClass}`} />
+                      </div>
+                      <div className="min-w-0">
+                        <div className="text-[14px] font-semibold text-[#111827] truncate">
+                          {row.platform}
+                        </div>
+                        <div className="text-[11px] text-[#71717A] font-mono tabular-nums">
+                          {row.aspect} · {activeTier.tierLabel}
+                        </div>
+                      </div>
+                    </div>
+                    <span className="text-[12px] font-mono tabular-nums text-[#3F3F46] whitespace-nowrap shrink-0">
+                      {activeTier.w} × {activeTier.h}
+                    </span>
+                  </button>
 
-          <div className="px-4 py-1.5 text-xs font-semibold text-[#52525B] bg-[#EBEBED]">
-            Brush
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setExpandedPlatformId((cur) => (cur === row.id ? null : row.id))
+                    }
+                    aria-label={`Choose resolution for ${row.platform}`}
+                    className="h-9 px-2 rounded-lg bg-[#F4F4F5] hover:bg-[#E4E4E7] text-[#18181B] flex items-center gap-1 text-[11px] font-semibold shrink-0"
+                  >
+                    <span>{activeTier.shortLabel}</span>
+                    {isExpanded ? (
+                      <ChevronUp className="w-3.5 h-3.5" />
+                    ) : (
+                      <ChevronDown className="w-3.5 h-3.5" />
+                    )}
+                  </button>
+                </div>
+
+                {isExpanded && (
+                  <div className="px-4 pb-3 pt-1 flex flex-wrap gap-1.5 bg-[#FAFAFA] border-t border-[#F4F4F5]">
+                    {row.tiers.map((tier, idx) => {
+                      const active = idx === tierIdx;
+                      return (
+                        <button
+                          key={tier.id}
+                          type="button"
+                          onClick={() => {
+                            setSelectedTiers((prev) => ({ ...prev, [row.id]: idx }));
+                          }}
+                          className={`px-2.5 py-1.5 rounded-lg text-[11px] font-medium transition-colors flex items-center gap-1.5 whitespace-nowrap ${
+                            active
+                              ? 'bg-[#2B7FF7] text-white shadow-sm'
+                              : 'bg-white border border-[#D4D4D8] text-[#27272A] hover:bg-[#F4F4F5]'
+                          }`}
+                        >
+                          <span className="font-semibold">{tier.shortLabel}</span>
+                          <span
+                            className={`font-mono tabular-nums text-[10px] ${
+                              active ? 'text-blue-100' : 'text-[#71717A]'
+                            }`}
+                          >
+                            {tier.w}×{tier.h}
+                          </span>
+                        </button>
+                      );
+                    })}
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setFpsDialog({
+                          label: `${row.platform} (${activeTier.shortLabel})`,
+                          w: activeTier.w,
+                          h: activeTier.h,
+                        })
+                      }
+                      className="ml-auto px-3 py-1.5 rounded-lg bg-[#18181B] hover:bg-black text-white text-[11px] font-semibold whitespace-nowrap"
+                    >
+                      Use {activeTier.shortLabel} →
+                    </button>
+                  </div>
+                )}
+              </div>
+            );
+          })}
+
+          {/* Custom Animation Canvas Size (240px - 4096px) */}
+          <div className="border-b border-[#E4E4E7] bg-white">
+            <div className="flex items-center justify-between px-4 py-3 gap-2 min-h-[56px]">
+              <button
+                type="button"
+                onClick={() => setShowCustomEdit(true)}
+                className="flex-1 flex items-center justify-between gap-3 text-left"
+              >
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="w-7 flex items-center justify-center shrink-0">
+                    <div className="w-5 h-5 border-2 border-dashed border-[#3F3F46] rounded-[2px]" />
+                  </div>
+                  <div>
+                    <div className="text-[14px] font-semibold text-[#111827]">Custom Size</div>
+                    <div className="text-[11px] text-[#71717A]">240px — 4096px (4K Max)</div>
+                  </div>
+                </div>
+                <span className="text-[12px] font-mono tabular-nums text-[#3F3F46] whitespace-nowrap">
+                  {customW} × {customH}
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowCustomEdit(true)}
+                aria-label="Edit custom dimensions"
+                className="w-9 h-9 flex items-center justify-center rounded-lg bg-[#F4F4F5] hover:bg-[#E4E4E7] text-[#52525B] hover:text-[#111827]"
+              >
+                <Pencil className="w-4 h-4" />
+              </button>
+            </div>
           </div>
-          {renderRow({ id: 'brush_pat', label: 'Brush Pattern', w: 512, h: 512, ratioClass: 'w-5 h-5' }, false)}
         </div>
       </div>
 
@@ -295,7 +358,7 @@ export function NewProjectModal({
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between">
-              <span className="text-sm font-bold">Custom Canvas Size</span>
+              <span className="text-sm font-bold">Custom Animation Size</span>
               <button type="button" onClick={() => setShowCustomEdit(false)}>
                 <X className="w-4 h-4 text-[#71717A]" />
               </button>
@@ -305,7 +368,7 @@ export function NewProjectModal({
                 <span className="text-[#52525B]">Width (px)</span>
                 <input
                   type="number"
-                  min={256}
+                  min={240}
                   max={4096}
                   value={customW}
                   onChange={(e) => setCustomW(Number(e.target.value))}
@@ -316,7 +379,7 @@ export function NewProjectModal({
                 <span className="text-[#52525B]">Height (px)</span>
                 <input
                   type="number"
-                  min={192}
+                  min={240}
                   max={4096}
                   value={customH}
                   onChange={(e) => setCustomH(Number(e.target.value))}
@@ -334,17 +397,20 @@ export function NewProjectModal({
               </button>
               <button
                 type="button"
-                onClick={() => createAndClose('Custom', customW, customH, fps, 'blank')}
+                onClick={() => {
+                  setShowCustomEdit(false);
+                  setFpsDialog({ label: 'Custom', w: customW, h: customH });
+                }}
                 className="px-4 py-1.5 text-xs font-semibold rounded-lg bg-[#2B7FF7] text-white"
               >
-                OK
+                Next
               </button>
             </div>
           </div>
         </div>
       )}
 
-      {/* Exact White Animation FPS Picker Dialog matching video 00:19 */}
+      {/* Animation FPS Picker Dialog */}
       {fpsDialog && (
         <div
           className="fixed inset-0 z-60 flex items-center justify-center bg-black/55 p-4"
@@ -355,15 +421,19 @@ export function NewProjectModal({
             onClick={(e) => e.stopPropagation()}
           >
             <div className="px-4 py-2.5 bg-[#E5E5E7] border-b border-[#D4D4D8] flex items-center justify-between">
-              <span className="text-sm font-bold">Animation</span>
+              <div className="min-w-0">
+                <div className="text-sm font-bold truncate">{fpsDialog.label}</div>
+                <div className="text-[11px] font-mono tabular-nums text-[#52525B]">
+                  {fpsDialog.w} × {fpsDialog.h} px
+                </div>
+              </div>
               <button type="button" onClick={() => setFpsDialog(null)}>
                 <X className="w-4 h-4 text-[#111827]" />
               </button>
             </div>
 
             <div className="p-4 space-y-4">
-              {/* Crisp White Preview Canvas with Running Figure */}
-              <div className="w-full aspect-[16/10] bg-white border border-[#D4D4D8] flex items-center justify-center">
+              <div className="w-full aspect-[16/10] bg-white border border-[#D4D4D8] rounded-lg flex items-center justify-center">
                 <svg viewBox="0 0 120 90" className="w-28 h-24">
                   <g transform={`translate(64, ${46 - bounce})`}>
                     <circle cx="0" cy="-18" r="7" fill="none" stroke="#18181B" strokeWidth="2" />
@@ -399,16 +469,32 @@ export function NewProjectModal({
                 </svg>
               </div>
 
-              <div className="space-y-1.5">
+              <div className="space-y-2">
                 <div className="flex items-center justify-between text-xs font-medium text-[#18181B]">
                   <span>Frames Per Second</span>
-                  <span className="font-mono tabular-nums font-bold">{fps}</span>
+                  <span className="font-mono tabular-nums font-bold">{fps} FPS</span>
+                </div>
+                <div className="grid grid-cols-4 gap-1.5">
+                  {[8, 12, 24, 30].map((presetFps) => (
+                    <button
+                      key={presetFps}
+                      type="button"
+                      onClick={() => setFps(presetFps)}
+                      className={`py-1.5 rounded-lg text-xs font-mono font-semibold ${
+                        fps === presetFps
+                          ? 'bg-[#2B7FF7] text-white'
+                          : 'bg-white border border-[#D4D4D8] text-[#18181B] hover:bg-black/5'
+                      }`}
+                    >
+                      {presetFps} fps
+                    </button>
+                  ))}
                 </div>
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
                     onClick={() => setFps((v) => Math.max(1, v - 1))}
-                    className="w-6 h-6 rounded-full bg-[#3F3F46] text-white flex items-center justify-center"
+                    className="w-7 h-7 rounded-full bg-[#3F3F46] text-white flex items-center justify-center"
                   >
                     <Minus className="w-3.5 h-3.5" />
                   </button>
@@ -426,7 +512,7 @@ export function NewProjectModal({
                   <button
                     type="button"
                     onClick={() => setFps((v) => Math.min(60, v + 1))}
-                    className="w-6 h-6 rounded-full bg-[#3F3F46] text-white flex items-center justify-center"
+                    className="w-7 h-7 rounded-full bg-[#3F3F46] text-white flex items-center justify-center"
                   >
                     <Plus className="w-3.5 h-3.5" />
                   </button>
@@ -442,9 +528,9 @@ export function NewProjectModal({
                   setFpsDialog(null);
                   createAndClose(target.label, target.w, target.h, fps, 'blank');
                 }}
-                className="w-full py-3 text-sm font-bold text-[#111827] hover:bg-black/5"
+                className="w-full py-3 text-sm font-bold text-[#2B7FF7] hover:bg-black/5"
               >
-                OK
+                Create Canvas
               </button>
             </div>
           </div>

@@ -59,6 +59,36 @@ jobs:
               fs.writeFileSync(p, xml);
             "
           fi
+          node -e "
+            const fs = require('fs');
+            const path = require('path');
+            function findMainActivity(dir) {
+              if (!fs.existsSync(dir)) return null;
+              for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+                const full = path.join(dir, entry.name);
+                if (entry.isDirectory()) {
+                  const found = findMainActivity(full);
+                  if (found) return found;
+                } else if (entry.name === 'MainActivity.java') {
+                  return full;
+                }
+              }
+              return null;
+            }
+            const mainPath = findMainActivity('android/app/src/main/java');
+            if (!mainPath) process.exit(0);
+            let java = fs.readFileSync(mainPath, 'utf8');
+            if (java.includes('POST_NOTIFICATIONS')) process.exit(0);
+            const imports = 'import android.Manifest;\nimport android.content.pm.PackageManager;\nimport android.os.Build;\nimport android.os.Bundle;\nimport androidx.core.app.ActivityCompat;\nimport androidx.core.content.ContextCompat;\n';
+            java = java.replace('import com.getcapacitor.BridgeActivity;', imports + 'import com.getcapacitor.BridgeActivity;');
+            const onCreateMethod = '\n    @Override\n    public void onCreate(Bundle savedInstanceState) {\n        super.onCreate(savedInstanceState);\n        if (Build.VERSION.SDK_INT >= 33) {\n            if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {\n                ActivityCompat.requestPermissions(this, new String[]{Manifest.permission.POST_NOTIFICATIONS}, 1001);\n            }\n        }\n    }\n';
+            const idx = java.lastIndexOf('}');
+            if (idx !== -1) {
+              java = java.slice(0, idx) + onCreateMethod + java.slice(idx);
+              fs.writeFileSync(mainPath, java);
+              console.log('Patched POST_NOTIFICATIONS runtime request in ' + mainPath);
+            }
+          "
 
       - name: Build Android APK
         working-directory: android

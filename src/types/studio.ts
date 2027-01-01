@@ -213,9 +213,25 @@ export interface TimelineFrame {
   role: 'first' | 'inbetween' | 'last';
   label: string;
   dataUrl: string;
-  duration?: number; // frames (1..12)
+  duration?: number; // frame weight / hold exposure (1..24 frames)
+  isKeyframe?: boolean; // explicit RoughAnimator-style keyframe marker
   param?: InBetweenFrameParam;
   edited?: boolean;
+}
+
+export type CameraEaseMode = 'easeInOut' | 'linear' | 'easeIn' | 'easeOut' | 'hold';
+
+export interface CameraPose {
+  zoom: number; // 0.25..4.0 (1 = 100%)
+  panX: number; // -1..1 normalized canvas width offset
+  panY: number; // -1..1 normalized canvas height offset
+  angleDeg: number; // -180..180 camera tilt/rotation
+}
+
+export interface CameraKeyframe extends CameraPose {
+  id: string;
+  atUnit: number; // 0-based exposure timeline unit
+  ease: CameraEaseMode;
 }
 
 export interface AudioTrackInfo {

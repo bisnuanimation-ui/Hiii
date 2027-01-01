@@ -27,6 +27,7 @@ import {
 interface LayerSheetProps {
   layers: LayerItem[];
   activeLayerId: string;
+  frameLabel?: string;
   hasSelection: boolean;
   showPaperBg: boolean;
   layerBg: 'white' | 'light-checker' | 'dark-checker';
@@ -54,6 +55,7 @@ interface LayerSheetProps {
 export function LayerSheet({
   layers,
   activeLayerId,
+  frameLabel,
   hasSelection,
   showPaperBg,
   layerBg,
@@ -87,7 +89,14 @@ export function LayerSheet({
     >
       {/* Header matching video 00:04 & 00:39 */}
       <div className="px-3.5 py-2 flex items-center justify-between border-b border-white/10">
-        <span className="text-[14px] font-semibold">Layer</span>
+        <div className="flex items-center gap-2">
+          <span className="text-[14px] font-semibold">Layer</span>
+          {frameLabel && (
+            <span className="px-1.5 py-0.5 rounded bg-amber-400/20 border border-amber-400/40 text-amber-200 font-mono text-[10px] font-semibold">
+              {frameLabel}
+            </span>
+          )}
+        </div>
         <button
           type="button"
           onClick={onClose}
